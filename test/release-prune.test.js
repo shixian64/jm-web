@@ -135,6 +135,43 @@ try {
   const again = run(['--root', toPosixPath(base), '--keep', '2', '--no-docker', '--apply']);
   assert.strictEqual(again.code, 0, again.out);
   assert.match(again.out, /已删除 0 \/ 计划 0 项/);
+
+  // 显式 --prune-shared：保护 .env、当前 prod 编排与最新备份，删除过期 predeploy 备份、构建日志与陈旧锁。
+  const shared = path.join(base, 'shared');
+  const backups = path.join(shared, 'backups');
+  fs.mkdirSync(backups, { recursive: true });
+  fs.writeFileSync(path.join(shared, '.env'), 'ACCESS_PASSWORD=keep\n');
+  fs.writeFileSync(path.join(shared, 'docker-compose.prod.yml'), 'services: {}\n');
+  fs.writeFileSync(path.join(shared, 'deployment-state.txt'), `${currentId}\n`);
+  for (const bid of [ids[0], ids[5], ids[6], ids[7]]) {
+    fs.mkdirSync(path.join(backups, `predeploy-${bid}`), { recursive: true });
+    fs.writeFileSync(path.join(backups, `predeploy-${bid}`, 'state.txt'), bid);
+  }
+  fs.writeFileSync(path.join(shared, `build-${ids[0]}.log`), 'old-log');
+  fs.writeFileSync(path.join(shared, `.env.bak.${ids[1]}`), 'old-env-bak');
+  fs.writeFileSync(path.join(shared, `docker-compose.prod.${ids[0]}.yml`), 'old-compose');
+  fs.writeFileSync(path.join(shared, `docker-compose.prod.${ids[7]}.yml`), 'recent-compose');
+  const staleLock = path.join(shared, '.deploy-release.lock');
+  fs.mkdirSync(staleLock);
+  fs.utimesSync(staleLock, twoDaysAgo, twoDaysAgo);
+
+  const sharedDry = run(['--root', toPosixPath(base), '--keep', '2', '--no-docker', '--prune-shared']);
+  assert.strictEqual(sharedDry.code, 0, sharedDry.out);
+  assert.ok(fs.existsSync(path.join(backups, `predeploy-${ids[0]}`)), 'dry-run 不得删除 shared 备份');
+
+  const sharedApplied = run(['--root', toPosixPath(base), '--keep', '2', '--no-docker', '--prune-shared', '--apply']);
+  assert.strictEqual(sharedApplied.code, 0, sharedApplied.out);
+  assert.ok(!fs.existsSync(path.join(backups, `predeploy-${ids[0]}`)), '过期 predeploy 备份应删除');
+  assert.ok(fs.existsSync(path.join(backups, `predeploy-${ids[5]}`)), 'current 对应备份必须保留');
+  assert.ok(fs.existsSync(path.join(backups, `predeploy-${ids[7]}`)), '最新备份必须保留');
+  assert.ok(!fs.existsSync(path.join(shared, `build-${ids[0]}.log`)), '旧构建日志应删除');
+  assert.ok(!fs.existsSync(path.join(shared, `.env.bak.${ids[1]}`)), '旧 .env.bak 应删除');
+  assert.ok(!fs.existsSync(path.join(shared, `docker-compose.prod.${ids[0]}.yml`)), '旧 prod compose 快照应删除');
+  assert.ok(fs.existsSync(path.join(shared, `docker-compose.prod.${ids[7]}.yml`)), '最新 prod compose 快照应保留');
+  assert.ok(!fs.existsSync(staleLock), '超过阈值的残留部署锁应删除');
+  assert.strictEqual(fs.readFileSync(path.join(shared, '.env'), 'utf8'), 'ACCESS_PASSWORD=keep\n', 'shared/.env 绝不可被触碰');
+  assert.strictEqual(fs.readFileSync(path.join(shared, 'docker-compose.prod.yml'), 'utf8'), 'services: {}\n');
+  assert.strictEqual(fs.readFileSync(path.join(shared, 'deployment-state.txt'), 'utf8'), `${currentId}\n`);
 } finally {
   fs.rmSync(base, { recursive: true, force: true });
 }

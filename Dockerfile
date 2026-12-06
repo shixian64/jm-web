@@ -7,7 +7,7 @@ WORKDIR /app
 # 再交给非 root 进程读取。构建时显式把全部运行文件归 node 用户所有。
 COPY --chown=node:node package.json server.js LICENSE ./
 COPY --chown=node:node package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts=false
+RUN npm ci --omit=dev --ignore-scripts
 COPY --chown=node:node lib ./lib
 COPY --chown=node:node public ./public
 

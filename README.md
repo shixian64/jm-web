@@ -227,6 +227,7 @@ docker compose --env-file .env \
 | `JM_UA` | `okhttp/4.9.3` | 请求上游使用的 UA |
 | `JM_TIMEOUT` | `10000` | 上游单域名超时（毫秒） |
 | `JM_TOTAL_TIMEOUT` | `35000` | 上游全部域名轮询总时间预算（毫秒） |
+| `JMW_UPSTREAM_KEEPALIVE_MS` | `60000` | 上游 HTTPS 连接池 keep-alive 超时（毫秒） |
 | `JMW_DATA_DIR` | `./data` | 会话与设置持久化目录；Compose 内固定为 `/app/data` |
 | `JMW_HOST_DATA_DIR` | `./data` | 仅 Compose：挂载到 `/app/data` 的已存在宿主机目录；原生 Linux 上须可由 `1000:1000` 写入 |
 | `JMW_MAX_CHAPTER_IMAGES` | `2000` | 单章节允许解析的图片数量上限（范围 1–10000，防止异常响应耗尽浏览器/内存） |
@@ -250,6 +251,7 @@ docker compose --env-file .env \
 | `TRANSLATION_UPLOAD_TIMEOUT_MS` / `TRANSLATION_DEADLINE_MS` | `30000` / `120000` | 上传读取期限 / 覆盖上传到结果回传的整体截止时间 |
 | `TRANSLATION_MAX_UPLOAD_CONNECTIONS` / `TRANSLATION_UPLOAD_TIMEOUT_SECONDS` | `8` / `60` | 翻译容器上传阶段准入与慢速上传总期限 |
 | `TRANSLATION_MAX_UPLOAD_WAITERS` / `TRANSLATION_UPLOAD_WAIT_SECONDS` | `16` / `5` | 翻译容器等待上传槽位的队列长度与秒数；任一为 `0` 时不排队，满队列返回 429 |
+| `TRANSLATION_MAX_CACHE_BYTES` | `2147483648` | 翻译容器磁盘结果缓存总字节上限（默认 2 GiB，超限按最旧条目自动淘汰） |
 | `TRANSLATION_REQUIRE_TOKEN` | `0` | 严格模式：置 `1` 时翻译容器在空令牌下拒绝启动 |
 | `JMW_MAX_API_RESPONSE_BYTES` | `16777216` | 上游 API 单响应大小上限（字节，范围 1–32 MiB） |
 | `JMW_MAX_AI_STREAM_BYTES` | `16777216` | 单次 AI 流式响应大小上限（字节，范围 1–64 MiB） |

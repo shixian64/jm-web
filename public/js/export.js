@@ -171,20 +171,32 @@ export async function buildZip(entries, { onProgress, signal, mime = 'applicatio
 }
 
 async function chapterEntries(aid, photoId, prefix = '') {
-  const [chapter, images] = await Promise.all([
+  const [chapter, rawImages] = await Promise.all([
     getOfflineChapter(aid, photoId),
     listOfflineImages(aid, photoId),
   ]);
   if (!chapter) throw new Error('离线章节不存在');
+  if (chapter.complete === false) throw new Error('离线章节尚未下载完整，无法导出');
+  const images = [...rawImages].sort((a, b) => Number(a?.index ?? 0) - Number(b?.index ?? 0));
   if (!images.length) throw new Error('离线章节没有图片');
-  const digits = Math.max(3, String(images.length).length);
+  const expectedCount = Number(chapter.imageCount || 0);
+  if (expectedCount > 0 && images.length !== expectedCount) {
+    throw new Error(`离线章节图片不完整（${images.length}/${expectedCount}）`);
+  }
+  const maxPageNum = Math.max(images.length, ...images.map((img, i) => (Number.isInteger(Number(img?.index)) ? Number(img.index) + 1 : i + 1)));
+  const digits = Math.max(3, String(maxPageNum).length);
   return {
     chapter,
-    entries: images.map((image, index) => ({
-      name: `${prefix}${String(index + 1).padStart(digits, '0')}.${extensionFor(image)}`,
-      blob: image.blob,
-      date: new Date(image.updatedAt || chapter.updatedAt || Date.now()),
-    })),
+    entries: images.map((image, index) => {
+      const pageNum = Number.isInteger(Number(image?.index)) && Number(image.index) >= 0
+        ? Number(image.index) + 1
+        : index + 1;
+      return {
+        name: `${prefix}${String(pageNum).padStart(digits, '0')}.${extensionFor(image)}`,
+        blob: image.blob,
+        date: new Date(image.updatedAt || chapter.updatedAt || Date.now()),
+      };
+    }),
   };
 }
 
@@ -317,12 +329,14 @@ async function runPrint(popup, title, sections, { autoPrint = true } = {}) {
     Promise.all(pending),
     new Promise((resolve) => setTimeout(resolve, 30_000)),
   ]);
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     for (const url of urls) URL.revokeObjectURL(url);
   };
-  popup.addEventListener('afterprint', cleanup, { once: true });
+  // 仅在窗口卸载或兜底超时后回收 Blob URL，避免取消打印后在同一预览窗口再次打印出现空白。
   popup.addEventListener('pagehide', cleanup, { once: true });
-  // afterprint 在部分移动浏览器中不会触发，保留足够时间后兜底回收。
   setTimeout(cleanup, 10 * 60_000);
   if (autoPrint) {
     popup.focus();
@@ -336,12 +350,17 @@ export async function printOfflineChapter(aid, photoId, options = {}) {
   // 必须在第一次 await 前开窗，才能保留用户点击手势，避免弹窗拦截。
   const popup = openPrintWindow('正在准备 PDF', options.window);
   try {
-    const [album, chapter, images] = await Promise.all([
+    const [album, chapter, rawImages] = await Promise.all([
       getOfflineAlbum(aid),
       getOfflineChapter(aid, photoId),
       listOfflineImages(aid, photoId),
     ]);
-    if (!chapter || !images.length) throw new Error('离线章节不存在或没有图片');
+    const images = [...rawImages].sort((a, b) => Number(a?.index ?? 0) - Number(b?.index ?? 0));
+    if (!chapter || chapter.complete === false || !images.length) throw new Error('离线章节不存在或尚未下载完整');
+    const expectedCount = Number(chapter.imageCount || 0);
+    if (expectedCount > 0 && images.length !== expectedCount) {
+      throw new Error(`离线章节图片不完整（${images.length}/${expectedCount}）`);
+    }
     const title = `${(album && album.name) || aid} - ${chapter.name || photoId}`;
     popup.document.title = safeFilename(title);
     return await runPrint(popup, title, [{ name: chapter.name || String(photoId), images }], options);

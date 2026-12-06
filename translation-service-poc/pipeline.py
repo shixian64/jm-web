@@ -14,6 +14,7 @@ changing the reader contract.
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import math
@@ -29,6 +30,16 @@ import cv2
 import numpy as np
 from opencc import OpenCC
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    cv2.setNumThreads(1)
+except Exception:  # pragma: no cover
+    pass
+
+Image.init()
+ALLOWED_PIL_FORMATS = tuple(
+    fmt for fmt in ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF") if fmt in Image.OPEN
+)
 
 try:  # The POC uses the small CPU package; Docker installs this dependency.
     from rapidocr_onnxruntime import RapidOCR
@@ -54,7 +65,10 @@ OCR_REPAIRS = {
     "那磨": "那麼",
     "這磨": "這麼",
     "老檬子": "老樣子",
-    "檬": "樣",
+    "怎檬": "怎樣",
+    "這檬": "這樣",
+    "那檬": "那樣",
+    "一檬": "一樣",
     "舆": "與",
     "遺有": "還有",
     "遗有": "還有",
@@ -73,7 +87,9 @@ OCR_REPAIRS = {
     "俊將": "後將",
     "剪動": "勞動",
     "重性": "複性",
-    "瓣": "辦",
+    "怎麼瓣": "怎麼辦",
+    "怎魔瓣": "怎麼辦",
+    "怎磨瓣": "怎麼辦",
 }
 
 
@@ -117,6 +133,11 @@ def resolve_font() -> Path:
         "找不到中文字体，请设置 TRANSLATION_FONT；已尝试: "
         + ", ".join(str(p) for p in _font_candidates())
     )
+
+
+@functools.lru_cache(maxsize=64)
+def _load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(font_path, size=size)
 
 
 @dataclass
@@ -342,12 +363,12 @@ def _draw_glyph(
     # A square-ish size works for both horizontal and vertical CJK cells.
     size = max(10, round(min(max(line_height, 10), max(y1 - y0, 10)) * 0.96))
     while size > 8:
-        font = ImageFont.truetype(str(font_path), size=size)
+        font = _load_font(str(font_path), size)
         bbox = draw.textbbox((0, 0), glyph, font=font)
         if bbox[2] - bbox[0] <= (x1 - x0) * 0.84 and bbox[3] - bbox[1] <= (y1 - y0) * 0.90:
             break
         size -= 1
-    font = ImageFont.truetype(str(font_path), size=max(8, size))
+    font = _load_font(str(font_path), max(8, size))
     bbox = draw.textbbox((0, 0), glyph, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     draw.text(
@@ -462,7 +483,7 @@ class TranslationPipeline:
         decode_start = time.perf_counter()
         source_format = ""
         try:
-            with Image.open(io.BytesIO(source)) as decoded:
+            with Image.open(io.BytesIO(source), formats=ALLOWED_PIL_FORMATS or None) as decoded:
                 width, height = decoded.size
                 if width <= 0 or height <= 0 or width * height > self.max_pixels:
                     raise ValueError("图片尺寸超过服务限制")
@@ -514,7 +535,7 @@ class TranslationPipeline:
                 if source_char == target_char or not (_is_cjk(source_char) and _is_cjk(target_char)):
                     continue
                 stats.candidate_chars += 1
-                box = _cell_box(detection.polygon, raw, index, orientation, stats.width, stats.height)
+                box = _cell_box(detection.polygon, source_text, index, orientation, stats.width, stats.height)
                 if box is None:
                     stats.skipped_chars += 1
                     continue

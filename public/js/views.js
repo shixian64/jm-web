@@ -671,9 +671,10 @@ export function promoteListView(root, params) {
       const res = await api.promoteList(id, p, signal);
       const data = res.data || {};
       const content = data.content || data.list || [];
+      const visible = filterComics(content, setting.blockedTagList || []);
       const total = Number(data.total) || 0;
       return {
-        items: content.map(comicCard),
+        items: visible.map(comicCard),
         hasMore: total ? p * 20 < total : content.length >= 20,
       };
     } catch (e) {
@@ -681,7 +682,8 @@ export function promoteListView(root, params) {
       if (!fallbackUsed && p === 1 && fallback && fallback.content.length && !isAbort(e)) {
         fallbackUsed = true;
         toast('完整列表暂不可用，已显示首页缓存内容');
-        return { items: fallback.content.map(comicCard), hasMore: false };
+        const visibleFallback = filterComics(fallback.content, setting.blockedTagList || []);
+        return { items: visibleFallback.map(comicCard), hasMore: false };
       }
       throw e;
     }
@@ -778,7 +780,8 @@ export function weekView(root, params, ctx) {
           const r = await api.weekFilter(curCat, curType, p, controller.signal);
           if (destroyed || isInactive(ctx) || controller.signal.aborted || seq !== loadSeq) return;
           const d = r.data || {};
-          const items = d.list || [];
+          const rawItems = d.list || [];
+          const items = filterComics(rawItems, setting.blockedTagList || []);
           if (!items.length) {
             listWrap.replaceChildren(h('div', { class: 'empty' }, h('div', { class: 'big' }, icon('calendar-days', 40)), '该期暂无内容'));
             return;
@@ -1104,10 +1107,11 @@ export async function albumView(root, id, ctx) {
   }
 
   // 相关推荐
-  if (relatedList.length) {
+  const visibleRelated = filterComics(relatedList, setting.blockedTagList || []);
+  if (visibleRelated.length) {
     body.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, '相关推荐'));
     const strip = h('div', { class: 'hscroll' });
-    relatedList.forEach((it) => strip.append(comicCard(it)));
+    visibleRelated.forEach((it) => strip.append(comicCard(it)));
     body.append(strip);
   }
 
@@ -1232,7 +1236,7 @@ function buildComposer(wrap, aid, reload, ctx) {
         btn.disabled = true;
         btn.textContent = '发表中…';
         try {
-          await api.comment(aid, content, spoiler.checked ? '1' : '0');
+          await api.comment(aid, content, spoiler.checked ? '2' : '1');
           if (isInactive(ctx)) return;
           toast('评论已发表');
           ta.value = '';
@@ -1413,7 +1417,7 @@ function toggleReplyComposer(host, { aid, cid, nickname, reload, ctx }) {
       submit.disabled = true;
       submit.textContent = '发送中…';
       try {
-        await api.comment(aid, value, spoiler.checked ? '1' : '0', cid);
+        await api.comment(aid, value, spoiler.checked ? '2' : '1', cid);
         if (isInactive(ctx)) return;
         toast('回复已发表');
         host.replaceChildren();

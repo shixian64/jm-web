@@ -459,3 +459,52 @@ def test_probe_access_log_filter_drops_health_checks_only():
     assert probe_filter.filter(access("/v1/translate/page")) is True
     assert probe_filter.filter(logging.LogRecord("x", logging.INFO, __file__, 1, "plain", None, None)) is True
     assert any(isinstance(f, ProbeAccessFilter) for f in logging.getLogger("uvicorn.access").filters)
+
+
+def test_disk_cache_prunes_oldest_entries_when_over_byte_cap(tmp_path):
+    config = ServiceConfig(
+        cache_dir=tmp_path,
+        workers=1,
+        service_token="secret",
+        max_cache_bytes=200,
+    )
+    manager = TranslationJobManager(config, pipeline=FakePipeline())
+    app = create_app(config=config, manager=manager)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer secret", "Content-Type": "image/png"}
+        keys = []
+        for idx in range(3):
+            res = client.post(
+                "/v1/translate/page?waitMs=1000",
+                content=image_bytes((idx * 40, 10, 20)),
+                headers=headers,
+            )
+            assert res.status_code == 200
+            keys.append(res.json()["cacheKey"])
+            time.sleep(0.02)
+        manager.prune_disk_cache()
+        assert not manager.result_path(keys[0]).exists(), "超出字节上限后最旧缓存必须被淘汰"
+        assert not manager.manifest_path(keys[0]).exists()
+        # 单条可能已接近或略超 200B 测试小上限；验证不会无界保留全部三条。
+        remaining = sum(1 for key in keys if manager.result_path(key).exists())
+        assert remaining < len(keys)
+
+
+def test_failed_pipeline_job_returns_502_not_202(tmp_path):
+    class BrokenPipeline:
+        version = "broken-v1"
+
+        def process(self, _source: bytes):
+            raise ValueError("corrupt image")
+
+    config = ServiceConfig(cache_dir=tmp_path, workers=1, inline_wait_ms=1000, service_token="secret")
+    manager = TranslationJobManager(config, pipeline=BrokenPipeline())
+    app = create_app(config=config, manager=manager)
+    with TestClient(app) as client:
+        res = client.post(
+            "/v1/translate/page?waitMs=1000",
+            content=image_bytes(),
+            headers={"Authorization": "Bearer secret", "Content-Type": "image/png"},
+        )
+        assert res.status_code == 502
+        assert res.json()["status"] == "error"

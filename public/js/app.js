@@ -1,6 +1,6 @@
 // 应用外壳与路由：顶栏（桌面导航）/ 底部 Tab（手机）/ 各页面挂载
 import { applyTheme, setting } from './store.js';
-import { api, prefetchBootHome, markBootSeen, commentAvatarSrc } from './api.js';
+import { api, prefetchBootHome, markBootSeen, primeBootMe, commentAvatarSrc } from './api.js';
 import { startAnalytics, trackPage } from './analytics-client.js';
 import { h, toast, errorBox, routeErrorMessage, disposeImageRetries, observeImageRetries } from './ui.js';
 import { icon } from './icons.js';
@@ -437,6 +437,7 @@ function highlightNav(path) {
 let applicationStarted = false;
 
 function startApplication() {
+  accessGateOpen = false;
   if (applicationStarted) return;
   applicationStarted = true;
   markBootSeen();
@@ -467,9 +468,13 @@ async function boot() {
   try {
     const res = await fetch('/api/me', { signal: accessProbe.signal });
     if (res.status === 401) {
+      accessGateOpen = true;
       const { passwordGate } = await import('./gate.js');
       passwordGate(startApplication);
       return;
+    }
+    if (res.ok) {
+      try { primeBootMe(await res.json()); } catch (_) {}
     }
   } catch (e) {
     console.warn('[boot] 访问保护检查失败:', e && e.message);

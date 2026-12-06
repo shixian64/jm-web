@@ -649,6 +649,8 @@ export function mountReader(root, photoId, query, options = {}) {
       readerToolbarAutoHide: setting.readerToolbarAutoHide,
       readMemoryOptEnabled: setting.readMemoryOptEnabled,
       readDecodeConcurrency: setting.readDecodeConcurrency,
+      translationAvailable: state.translationAvailable === true,
+      readTranslationEnabled: setting.readTranslationEnabled === true,
       zoom: state.zoom,
       current: state.cur,
       total: state.images.length,
@@ -700,6 +702,15 @@ export function mountReader(root, photoId, query, options = {}) {
     if (key === 'prefetchCount' && Number(previous) !== Number(value)) refreshPrefetchWindow();
     if (key === 'shunt' && String(previous) !== value && !offline && state.images.length) {
       refreshImageShunt(value);
+    }
+    if (key === 'readTranslationEnabled' && Boolean(previous) !== Boolean(value) && !offline && state.translationAvailable && state.images.length) {
+      restartImagePipeline({ reuseDecoded: false });
+      const generation = imageGeneration;
+      const current = state.cur;
+      ensureDecoded(current).then((rec) => {
+        if (rec && !state.destroyed && generation === imageGeneration && state.cur === current) mountSlot(current);
+      });
+      prefetchAround(current);
     }
     applyReaderSettings();
     if (key === 'readerToolbarAutoHide') scheduleToolbarHide();
@@ -1003,8 +1014,16 @@ export function mountReader(root, photoId, query, options = {}) {
           throw new Error(`离线缓存不完整（缺少 ${missingImages} 页，异常 ${invalidImages} 页），请在下载中心重试或执行完整性检查`);
         }
         state.albumName = album?.name || '';
+        state.scrambleId = Number(chapter.scrambleId || 0);
+        state.speed = String(chapter.speed || '');
         // 按持久化 index 放入定长数组，绝不让缺失的中间页导致后续页码前移。
         state.images = imageSlots;
+        imageSlots.forEach((img, i) => {
+          const w = Number(img?.width); const hVal = Number(img?.height);
+          if (Number.isFinite(w) && w > 0 && Number.isFinite(hVal) && hVal > 0) {
+            state.dims.set(i, { width: w, height: hVal });
+          }
+        });
         state.chapters = chapters.filter((item) => item.complete === true).map((item, index) => ({
           id: String(item.photoId), name: String(item.name || ''), sort: Number(item.sort) || index,
         })).sort((a, b) => a.sort - b.sort);
@@ -1022,9 +1041,9 @@ export function mountReader(root, photoId, query, options = {}) {
       }
       return;
     }
-    const albumPromise = state.aid
+    let albumPromise = state.aid
       ? readerRequest(`/album?id=${encodeURIComponent(state.aid)}`).catch(() => null)
-      : Promise.resolve(null);
+      : null;
     // 与章节/详情并行读取能力配置；翻译关闭时阅读器不应逐页发送 503 探测请求。
     const translationConfigPromise = fetch('/api/config', {
       credentials: 'same-origin', signal,
@@ -1048,6 +1067,12 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     state.scrambleId = d.scrambleId || 0;
     state.speed = d.speed || '';
+    if (!state.aid && /^\d+$/.test(String(d.aid || ''))) {
+      state.aid = String(d.aid);
+      if (!albumPromise) {
+        albumPromise = readerRequest(`/album?id=${encodeURIComponent(state.aid)}`).catch(() => null);
+      }
+    }
     activeImageShunt = requestedShunt;
 
     // 配置是本机请求，正常应在毫秒级完成；设置上限避免异常时再次阻塞首图。
@@ -1056,15 +1081,26 @@ export function mountReader(root, photoId, query, options = {}) {
       new Promise((resolve) => setTimeout(() => resolve(null), 500)),
     ]);
     if (state.destroyed || signal.aborted) return;
-    state.translationAvailable = config?.translation?.available === true;
+    if (config) {
+      state.translationAvailable = config?.translation?.available === true;
+    } else {
+      translationConfigPromise.then((lateConfig) => {
+        if (state.destroyed || signal.aborted || !lateConfig) return;
+        const available = lateConfig?.translation?.available === true;
+        if (state.translationAvailable !== available) {
+          state.translationAvailable = available;
+          settingsUI.refresh();
+        }
+      });
+    }
 
-    // 章节图片已就绪时立即挂载首屏；详情只负责标题、封面和章节抽屉，后台补齐。
+    // 章节图片已就绪时立即挂载首屏；详情只负责标题、封面和章节抽屉，后台无损补齐，不再二次全量重建 DOM。
     container.querySelector('.r-loading')?.remove();
     titleEl.textContent = `章节 ${state.photoId}`;
     render();
     trackComic(data.analyticsProof, signal);
 
-    const album = await albumPromise;
+    const album = albumPromise ? await albumPromise : null;
     if (state.destroyed) return;
     if (album && album.data && typeof album.data === 'object' && !Array.isArray(album.data)) {
       state.albumName = String(album.data.name || '');
@@ -1096,7 +1132,9 @@ export function mountReader(root, photoId, query, options = {}) {
     }
 
     syncReaderTitle();
-    render();
+    updateIndicator();
+    refreshScrollFooter();
+    if (state.aid) saveHistory();
   }
 
   function syncReaderTitle() {
@@ -1110,8 +1148,14 @@ export function mountReader(root, photoId, query, options = {}) {
     titleEl.title = full;
   }
 
+  function flushRetiredObjectUrls() {
+    for (const url of retiredObjectUrls) URL.revokeObjectURL(url);
+    retiredObjectUrls.clear();
+  }
+
   function retryInit() {
     if (state.destroyed) return;
+    flushRetiredObjectUrls();
     pages.replaceChildren();
     if (!container.querySelector('.r-loading')) {
       container.append(h('div', { class: 'r-loading', role: 'status' },
@@ -1122,6 +1166,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
   function showFatal(msg) {
     if (state.destroyed) return;
+    flushRetiredObjectUrls();
     pages.replaceChildren(h('div', { style: 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px' },
       h('div', { class: 'error-box' },
         h('div', null, msg),
@@ -1256,8 +1301,16 @@ export function mountReader(root, photoId, query, options = {}) {
   }
 
   function isRaw(idx) {
-    if (offline) return true;
     const img = state.images[idx];
+    if (offline) {
+      if (!img || img.decoded !== false) return true;
+      return !needsScramble({
+        photoId: Number(state.photoId),
+        scrambleId: state.scrambleId,
+        speed: state.speed,
+        name: img.name || '',
+      });
+    }
     if (!img) return true;
     return !needsScramble({
       photoId: Number(state.photoId),
@@ -1304,18 +1357,65 @@ export function mountReader(root, photoId, query, options = {}) {
    * 当前页翻译采用“短等待、失败回退”策略：译图在首次挂载前返回，避免
    * 用户先看到原图又被迟到的译图替换。邻页由同一个解码/翻译 Promise 预取。
    */
+  function pollTranslationJob(jobId, idx, generation, sourceVersion, imageSignal, initialDelayMs = 800) {
+    if (!jobId || !/^[0-9a-f]{16,64}$/i.test(String(jobId))) return;
+    const deadline = Date.now() + 15000;
+    const step = async (delayMs) => {
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, Math.max(250, Math.min(2000, Number(delayMs) || 800)));
+        imageSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+      });
+      if (state.destroyed || signal.aborted || imageSignal.aborted
+          || generation !== imageGeneration || sourceVersion !== imageSourceVersion
+          || setting.readTranslationEnabled !== true || Date.now() >= deadline) return;
+      try {
+        const res = await fetch(`/api/translation/job?jobId=${encodeURIComponent(jobId)}`, {
+          credentials: 'same-origin',
+          headers: { 'X-JMW-Data-Source': selectedDataSource() },
+          signal: imageSignal,
+        });
+        if (state.destroyed || imageSignal.aborted || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
+        if (res.status === 202) {
+          const info = await res.json().catch(() => null);
+          if (Date.now() < deadline) return step(info?.pollAfterMs || 900);
+          return;
+        }
+        if (!res.ok) {
+          await res.arrayBuffer().catch(() => {});
+          return;
+        }
+        const ct = String(res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+        if (ct !== 'image/webp') {
+          await res.arrayBuffer().catch(() => {});
+          return;
+        }
+        const webp = await res.blob();
+        if (!webp.size || state.destroyed || imageSignal.aborted
+            || generation !== imageGeneration || sourceVersion !== imageSourceVersion
+            || setting.readTranslationEnabled !== true) return;
+        const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+        if (idx < state.cur - radius || idx > state.cur + radius) return;
+        const url = URL.createObjectURL(webp);
+        const rec = readerDecodedRecord({ url, generation, sourceVersion, dims: state.dims.get(idx) });
+        retireDecoded(state.decoded.get(idx));
+        state.decoded.set(idx, rec);
+        if (state.mode === 'scroll' || state.cur === idx) mountSlot(idx);
+      } catch (_) {}
+    };
+    void step(initialDelayMs);
+  }
+
   async function translatePageBlob(blob, idx, generation, sourceVersion, imageSignal) {
     if (!(blob instanceof Blob) || !blob.size) return null;
-    if (state.translationAvailable !== true) return null;
+    if (state.translationAvailable !== true || setting.readTranslationEnabled !== true) return null;
     const query = new URLSearchParams({
       aid: String(state.aid || ''),
       photoId: String(state.photoId || ''),
       pageIndex: String(idx),
       targetLang: 'zh-CN',
       pipeline: 'fast',
-      // 翻译是增强功能，不应阻塞连续滚动的首图。服务端在该窗口内未就绪
-      // 即返回 202，阅读器会立即回退原图；后续预取仍可复用翻译缓存。
-      waitMs: idx === state.cur ? '300' : '1000',
+      // 翻译不应长时间阻塞首图；窗口内未就绪返回 202 时先展示原图并后台轮询热替换。
+      waitMs: idx === state.cur ? '600' : '1500',
     });
     let response;
     try {
@@ -1329,7 +1429,14 @@ export function mountReader(root, photoId, query, options = {}) {
         signal: imageSignal,
       });
       assertImageActive(generation, imageSignal);
-      if (!response.ok || response.status === 202 || response.status === 429) {
+      if (response.status === 202) {
+        const queued = await response.json().catch(() => null);
+        if (queued?.jobId) {
+          pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 800);
+        }
+        return null;
+      }
+      if (!response.ok || response.status === 429) {
         await response.arrayBuffer().catch(() => {});
         return null;
       }
@@ -1657,6 +1764,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
   function evictDecoded(idx, rec) {
     if (!rec || state.decoded.get(idx) !== rec) return;
+    retiredObjectUrls.delete(rec.url);
     URL.revokeObjectURL(rec.url);
     state.decoded.delete(idx);
     const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
@@ -1697,6 +1805,7 @@ export function mountReader(root, photoId, query, options = {}) {
     pageSlot = null;
     setProgress(0);
     container.classList.remove('paged', 'fit-width');
+    flushRetiredObjectUrls();
     pages.replaceChildren(...state.images.map((_, i) => {
       const slot = h('div', { class: 'slot', dataset: { idx: String(i), mounted: '0' } });
       slot.append(placeholderFor(i));
@@ -1744,7 +1853,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
     // 章节尾
     if (state.images.length) {
-      pages.append(h('div', { style: 'padding:30px 20px 60px;text-align:center;color:#667' },
+      pages.append(h('div', { class: 'r-scroll-footer', style: 'padding:30px 20px 60px;text-align:center;color:#667' },
         h('div', null, '本章完'),
         nextChapterLink(),
       ));
@@ -1754,6 +1863,13 @@ export function mountReader(root, photoId, query, options = {}) {
     updateIndicator();
     // 第一页内退出滚动阅读器时也应留下“继续阅读”记录。
     saveHistory();
+  }
+
+  function refreshScrollFooter() {
+    if (state.destroyed || state.mode !== 'scroll') return;
+    const footer = pages.querySelector('.r-scroll-footer');
+    if (!footer) return;
+    footer.replaceChildren(h('div', null, '本章完'), nextChapterLink());
   }
 
   function nextChapterLink() {
@@ -1814,6 +1930,7 @@ export function mountReader(root, photoId, query, options = {}) {
     container.classList.toggle('tap-only', state.mode === 'tap');
     container.classList.toggle('zoom-enabled', setting.supportZoom !== false);
     pageSlot = h('div', { class: 'slot', dataset: { mounted: '0' } });
+    flushRetiredObjectUrls();
     pages.replaceChildren(pageSlot);
     pages.scrollTop = 0;
 
@@ -2076,6 +2193,7 @@ export function mountReader(root, photoId, query, options = {}) {
   pages.addEventListener('scroll', pagesScrollHandler, { passive: true });
 
   const keyHandler = (e) => {
+    if (typeof document !== 'undefined' && document.documentElement?.dataset?.appLocked === '1') return;
     if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
     if (tutorialEl) {
       if (e.key === 'Escape') {
@@ -2195,7 +2313,7 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     try {
       const all = JSON.parse(localStorage.getItem('jmw_reader_progress') || '{}') || {};
-      const rec = all[progressKey()];
+      const rec = all[progressKey()] || (state.aid ? all[`chapter:${state.photoId}`] : null);
       if (rec && Number(rec.page) >= 0 && Number(rec.page) < state.images.length) return rec;
     } catch (_) {}
     if (!state.aid) return null;

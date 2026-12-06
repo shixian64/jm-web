@@ -75,6 +75,10 @@ jobs:
       - name: Test translation service in image
         run: |
           docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            -e PYTHONUSERBASE=/tmp/pyuser \
+            -e XDG_CONFIG_HOME=/tmp \
             --mount type=bind,source="$PWD/translation-service-poc/tests",target=/app/tests,readonly \
             --entrypoint sh jm-web-translation:ci \
             -c 'pip install --user "pytest>=8,<9" "httpx>=0.27,<1" && python -m pytest /app/tests -q -p no:cacheprovider'

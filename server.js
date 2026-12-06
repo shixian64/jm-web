@@ -43,7 +43,9 @@ const sessions = require('./lib/sessions');
 const settings = require('./lib/settings');
 const features = require('./lib/features');
 const { Analytics } = require('./lib/analytics');
-const { ChapterAiScheduler, chapterSourceTitle, effectiveChapterTitle } = require('./lib/chapter-ai');
+const {
+  ChapterAiScheduler, chapterSourceTitle, effectiveChapterTitle, CHAPTER_AI_PROMPT_VERSION,
+} = require('./lib/chapter-ai');
 const { createTranslationProxy } = require('./lib/translation-proxy');
 const {
   createStaticAssets, etagMatches, preferredEncoding, isVersionedAssetPath,
@@ -59,7 +61,7 @@ if (process.env.PORT && !portIsValid) {
 // 直接运行默认只监听回环；容器内需要端口发布时由镜像显式设置 0.0.0.0。
 const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const staticAssets = createStaticAssets({ publicDir: PUBLIC_DIR });
+const staticAssets = createStaticAssets({ publicDir: PUBLIC_DIR, getCsp: () => CSP });
 const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD || '';
 const SESSION_COOKIE_MAX_AGE = (() => {
   const fallback = 365 * 24 * 3600;
@@ -111,6 +113,7 @@ const IMAGE_QUEUE_TIMEOUT = Math.min(
     ? Math.floor(Number(process.env.JMW_IMAGE_QUEUE_TIMEOUT)) : 3000),
 );
 const IMAGE_DRAIN_TIMEOUT = 15000;
+const IMAGE_STREAM_IDLE_TIMEOUT = 10000;
 const IMAGE_PATH_TOTAL_TIMEOUT = 30000;
 // 单张图片最多尝试的线路数与“资源本身被拒绝”的停止阈值。生产 7 天日志里
 // 成功请求最多换线 3 次（第 4 条线路），换线 6 次以上的请求全部失败，
@@ -124,7 +127,7 @@ const IMAGE_FAILURE_CACHE_TTL_MS = 5 * 60 * 1000;
 const IMAGE_FAILURE_CACHE_LIMIT = 2000;
 const CACHEABLE_IMAGE_FAILURES = new Set(['upstream_http', 'mime', 'too_large', 'security']);
 const TRANSLATION_SERVICE_URL = String(process.env.TRANSLATION_SERVICE_URL || '').trim().replace(/\/+$/, '');
-const TRANSLATION_SERVICE_TOKEN = String(process.env.TRANSLATION_SERVICE_TOKEN || '');
+const TRANSLATION_SERVICE_TOKEN = String(process.env.TRANSLATION_SERVICE_TOKEN || '').trim();
 const TRANSLATION_MAX_PAGE_BYTES = Math.min(
   100 * 1024 * 1024,
   Math.max(1024 * 1024, Number(process.env.TRANSLATION_MAX_PAGE_BYTES) || 25 * 1024 * 1024),
@@ -161,76 +164,136 @@ const MAX_AI_STREAM_BYTES = Math.min(
 let activeAiRequests = 0;
 let activeSearchRequests = 0;
 
-const chapterAi = new ChapterAiScheduler({
-  dataDir: process.env.JMW_DATA_DIR || path.join(__dirname, 'data'),
-  model: process.env.AI_MODEL || 'grok-4.6',
-  apiKey: process.env.AI_API_KEY || '',
-  baseUrl: process.env.AI_BASE_URL || 'https://newapi.shixian.me/v1',
-  intervalMs: process.env.CHAPTER_AI_INTERVAL_MS || 30000,
-  maxRetries: process.env.CHAPTER_AI_MAX_RETRIES || 3,
-  maxConcurrency: process.env.CHAPTER_AI_CONCURRENCY || 1,
-  modelTimeoutMs: process.env.AI_TIMEOUT || 120000,
-  // 状态与任务预算上限（依据见 lib/chapter-ai.js；调整须同步 .env.example、
-  // docker-compose.yml 与 test/chapter-ai.test.js）。
-  maxQueueEntries: process.env.CHAPTER_AI_MAX_QUEUE_ENTRIES || 1000,
-  maxRecordEntries: process.env.CHAPTER_AI_MAX_RECORDS || 5000,
-  maxStatEntries: process.env.CHAPTER_AI_MAX_STATS || 2000,
-  maxStateBytes: process.env.CHAPTER_AI_MAX_STATE_BYTES || 8 * 1024 * 1024,
-  maxTaskPages: process.env.CHAPTER_AI_MAX_TASK_PAGES || 60,
-  maxTaskImageBytes: process.env.CHAPTER_AI_MAX_TASK_IMAGE_BYTES || 24 * 1024 * 1024,
-  maxTaskImagePixels: process.env.CHAPTER_AI_MAX_TASK_IMAGE_PIXELS || 40_000_000,
-  maxTaskDurationMs: process.env.CHAPTER_AI_MAX_TASK_DURATION_MS || 10 * 60 * 1000,
-  maxModelResponseBytes: process.env.CHAPTER_AI_MAX_MODEL_RESPONSE_BYTES || 4 * 1024 * 1024,
-  modelFetch: features.outboundFetch,
-  discover: async (scheduler) => {
-    const jar = anonymousJar();
-    const callPublic = (pathName, query = {}) => callPublicUpstream(pathName, query, { jar });
-    const feeds = await Promise.all([callPublic('/promote'), callPublic('/week')]);
-    const aids = new Set();
-    const rankWeights = new Map();
-    for (const feed of feeds) {
-      const value = feed?.data || feed;
-      const rows = Array.isArray(value) ? value : (value?.list || value?.albums || value?.items || []);
-      rows.slice(0, 20).forEach((row, index) => { const aid = String(row?.aid || row?.id || row?.AID || ''); if (/^\d{1,16}$/.test(aid)) { aids.add(aid); rankWeights.set(aid, Math.max(rankWeights.get(aid) || 0, Math.max(5, 100 - index * 4))); } });
-    }
-    scheduler.applyRankWeights(rankWeights);
-    for (const aid of [...aids].slice(0, 10)) {
+function sanitizeParsedChapterHost(parsed) {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  if (parsed.imghost && settings.isKnownImageHost(parsed.imghost)) {
+    settings.addImageHost(parsed.imghost);
+    return parsed;
+  }
+  const fallbackHost = settings.imageHosts()[0] || '';
+  if (!fallbackHost) return parsed;
+  parsed.imghost = fallbackHost;
+  if (Array.isArray(parsed.images)) {
+    parsed.images = parsed.images.map((it) => ({
+      ...it,
+      url: `${fallbackHost}/media/photos/${parsed.jmid}/${it.name}${parsed.cache || ''}`,
+    }));
+  }
+  return parsed;
+}
+
+function createDisabledChapterAi(reason) {
+  return {
+    state: { queue: [], records: {}, stats: {}, scheduler: { currentAid: '' } },
+    start() {},
+    stop() {},
+    flushSync() { return true; },
+    config() {
+      return {
+        enabled: false,
+        model: process.env.AI_MODEL || 'grok-4.6',
+        promptVersion: CHAPTER_AI_PROMPT_VERSION,
+        intervalMs: Number(process.env.CHAPTER_AI_INTERVAL_MS) || 30000,
+        maxConcurrency: Number(process.env.CHAPTER_AI_CONCURRENCY) || 1,
+        maxRetries: Number(process.env.CHAPTER_AI_MAX_RETRIES) || 3,
+        modelTimeoutMs: Number(process.env.AI_TIMEOUT) || 120000,
+        active: 0,
+        queued: 0,
+        maxQueueEntries: 0,
+        capacityBlocked: true,
+        recoveryRequired: true,
+        error: String(reason || ''),
+        currentAid: '',
+        currentPhotoId: '',
+      };
+    },
+    touchPopularity() { return 0; },
+    enqueue(_aid, _photoId, _priority = 0, _order = null, { manual = false } = {}) {
+      if (manual) {
+        throw Object.assign(new Error('章节分析历史状态待归档恢复，暂不可排队'), { code: 'queue_full' });
+      }
+      return null;
+    },
+    get() { return null; },
+  };
+}
+
+let chapterAi;
+try {
+  chapterAi = new ChapterAiScheduler({
+    dataDir: process.env.JMW_DATA_DIR || path.join(__dirname, 'data'),
+    model: process.env.AI_MODEL || 'grok-4.6',
+    apiKey: process.env.AI_API_KEY || '',
+    baseUrl: process.env.AI_BASE_URL || 'https://newapi.shixian.me/v1',
+    intervalMs: process.env.CHAPTER_AI_INTERVAL_MS || 30000,
+    maxRetries: process.env.CHAPTER_AI_MAX_RETRIES || 3,
+    maxConcurrency: process.env.CHAPTER_AI_CONCURRENCY || 1,
+    modelTimeoutMs: process.env.AI_TIMEOUT || 120000,
+    // 状态与任务预算上限（依据见 lib/chapter-ai.js；调整须同步 .env.example、
+    // docker-compose.yml 与 test/chapter-ai.test.js）。
+    maxQueueEntries: process.env.CHAPTER_AI_MAX_QUEUE_ENTRIES || 1000,
+    maxRecordEntries: process.env.CHAPTER_AI_MAX_RECORDS || 5000,
+    maxStatEntries: process.env.CHAPTER_AI_MAX_STATS || 2000,
+    maxStateBytes: process.env.CHAPTER_AI_MAX_STATE_BYTES || 8 * 1024 * 1024,
+    maxTaskPages: process.env.CHAPTER_AI_MAX_TASK_PAGES || 60,
+    maxTaskImageBytes: process.env.CHAPTER_AI_MAX_TASK_IMAGE_BYTES || 24 * 1024 * 1024,
+    maxTaskImagePixels: process.env.CHAPTER_AI_MAX_TASK_IMAGE_PIXELS || 40_000_000,
+    maxTaskDurationMs: process.env.CHAPTER_AI_MAX_TASK_DURATION_MS || 10 * 60 * 1000,
+    maxModelResponseBytes: process.env.CHAPTER_AI_MAX_MODEL_RESPONSE_BYTES || 4 * 1024 * 1024,
+    modelFetch: features.outboundFetch,
+    discover: async (scheduler) => {
+      const jar = anonymousJar();
+      const callPublic = (pathName, query = {}) => callPublicUpstream(pathName, query, { jar });
+      const feeds = await Promise.all([callPublic('/promote'), callPublic('/week')]);
+      const aids = new Set();
+      const rankWeights = new Map();
+      for (const feed of feeds) {
+        const value = feed?.data || feed;
+        const rows = Array.isArray(value) ? value : (value?.list || value?.albums || value?.items || []);
+        rows.slice(0, 20).forEach((row, index) => { const aid = String(row?.aid || row?.id || row?.AID || ''); if (/^\d{1,16}$/.test(aid)) { aids.add(aid); rankWeights.set(aid, Math.max(rankWeights.get(aid) || 0, Math.max(5, 100 - index * 4))); } });
+      }
+      scheduler.applyRankWeights(rankWeights);
+      for (const aid of [...aids].slice(0, 10)) {
+        try {
+          const out = await callPublic('/album', { id: aid });
+          const value = out?.data || out; const rows = Array.isArray(value?.series) ? value.series : [];
+          rows.forEach((row, index) => { const photoId = String(row?.id || ''); if (/^\d+$/.test(photoId)) { const order = Number(row?.sort); scheduler.enqueue(aid, photoId, scheduler.priorityFor(aid), Number.isFinite(order) ? order : index); } });
+        } catch (_) {}
+      }
+    },
+    fetchChapter: async (aid, photoId, signal) => {
+      const jar = anonymousJar();
+      const html = await callPublicUpstream('/chapter_view_template',
+        { id: photoId, app_img_shunt: '1', mode: 'vertical', page: '0', express: 'off', v: String(Math.floor(Date.now() / 1000)) },
+        { jar, signal });
+      const parsed = sanitizeParsedChapterHost(parsePhotoHtml(String(html)));
+      let name = '';
       try {
-        const out = await callPublic('/album', { id: aid });
-        const value = out?.data || out; const rows = Array.isArray(value?.series) ? value.series : [];
-        rows.forEach((row, index) => { const photoId = String(row?.id || ''); if (/^\d+$/.test(photoId)) { const order = Number(row?.sort); scheduler.enqueue(aid, photoId, scheduler.priorityFor(aid), Number.isFinite(order) ? order : index); } });
+        const album = await callPublicUpstream('/album', { id: aid }, { jar, signal });
+        const value = album?.data || album;
+        const rows = Array.isArray(value?.series) ? value.series : (Array.isArray(value?.chapters) ? value.chapters : []);
+        const row = rows.find((item) => String(item?.id || item?.photoId || '') === String(photoId));
+        name = chapterSourceTitle(row);
       } catch (_) {}
-    }
-  },
-  fetchChapter: async (aid, photoId, signal) => {
-    const jar = anonymousJar();
-    const html = await callPublicUpstream('/chapter_view_template',
-      { id: photoId, app_img_shunt: '1', mode: 'vertical', page: '0', express: 'off', v: String(Math.floor(Date.now() / 1000)) },
-      { jar, signal });
-    const parsed = parsePhotoHtml(String(html));
-    if (parsed.imghost) settings.addImageHost(parsed.imghost);
-    let name = '';
-    try {
-      const album = await callPublicUpstream('/album', { id: aid }, { jar, signal });
-      const value = album?.data || album;
-      const rows = Array.isArray(value?.series) ? value.series : (Array.isArray(value?.chapters) ? value.chapters : []);
-      const row = rows.find((item) => String(item?.id || item?.photoId || '') === String(photoId));
-      name = chapterSourceTitle(row);
-    } catch (_) {}
-    return { ...parsed, aid, name };
-  },
-  fetchImage: async (url, signal) => {
-    const fetched = await fetchImageResponse(url, 30000, features.dohLookup, signal);
-    try {
-      if (!fetched.response.ok || !fetched.response.body) throw new Error(`图片请求失败（HTTP ${fetched.response.status}）`);
-      const buffer = await readResponseBuffer(fetched.response, MAX_IMAGE_BYTES, '章节图片', fetched.signal);
-      if (!buffer.length) throw new Error('图片响应为空');
-      return buffer;
-    } finally { fetched.cleanup(); }
-  },
-  logger: (level, message) => features.addLog(level, message),
-});
-chapterAi.start();
+      return { ...parsed, aid, name };
+    },
+    fetchImage: async (url, signal) => {
+      const fetched = await fetchImageResponse(url, 30000, features.dohLookup, signal);
+      try {
+        if (!fetched.response.ok || !fetched.response.body) throw new Error(`图片请求失败（HTTP ${fetched.response.status}）`);
+        const buffer = await readResponseBuffer(fetched.response, MAX_IMAGE_BYTES, '章节图片', fetched.signal);
+        if (!buffer.length) throw new Error('图片响应为空');
+        return buffer;
+      } finally { fetched.cleanup(); }
+    },
+    logger: (level, message) => features.addLog(level, message),
+  });
+  chapterAi.start();
+} catch (error) {
+  console.error(`[警告] chapter-ai 初始化已降级为只读禁用态: ${error && error.message}`);
+  features.addLog('error', `chapter-ai 初始化降级: ${error && error.message}`);
+  chapterAi = createDisabledChapterAi(error && error.message);
+}
 
 const API_METHODS = Object.freeze({
   '/config': ['GET'],
@@ -264,6 +327,7 @@ const API_METHODS = Object.freeze({
   '/chapter': ['GET'],
   '/img': ['GET'],
   '/translation/page': ['POST'],
+  '/translation/job': ['GET'],
   '/setting': ['GET'],
   '/ai/config': ['GET'],
   '/ai/chat': ['POST'],
@@ -541,38 +605,68 @@ function sourcePageKey(items) {
   return crypto.createHash('sha256').update(JSON.stringify(keys)).digest('hex').slice(0, 32);
 }
 
-function readBody(req, limit = 1 << 20) {
+const BODY_READ_TIMEOUT_MS = 30_000;
+
+function readBody(req, limit = 1 << 20, signal = null, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
+    const declared = req.headers && req.headers['content-length'] !== undefined
+      ? Number(req.headers['content-length']) : NaN;
+    if (Number.isFinite(declared) && declared > limit) {
+      const overErr = new ApiError('请求体过大', 413);
+      overErr.closeConnection = true;
+      reject(overErr);
+      return;
+    }
     const chunks = [];
     let size = 0;
     let settled = false;
-    req.on('data', (c) => {
-      // 超限后仍保持 flowing 并丢弃后续字节，让 413 响应能正常发出；
-      // 直接 req.destroy() 会先把承载响应的同一 socket 重置。
+    let timer = null;
+    const finish = (error, buf) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      chunks.length = 0;
+      if (error) reject(error);
+      else resolve(buf);
+    };
+    const onData = (c) => {
       if (settled) return;
       size += c.length;
       if (size > limit) {
-        settled = true;
-        chunks.length = 0;
-        reject(new ApiError('请求体过大', 413));
+        const overErr = new ApiError('请求体过大', 413);
+        overErr.closeConnection = true;
+        finish(overErr);
         return;
       }
       chunks.push(c);
-    });
-    req.on('end', () => {
-      if (settled) return;
-      settled = true;
-      resolve(Buffer.concat(chunks));
-    });
-    req.on('error', (error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    });
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks));
+    const onError = (error) => finish(error);
+    const onAbort = () => finish(signal && signal.reason instanceof Error ? signal.reason : clientDisconnectError());
+    if (signal && signal.aborted) {
+      onAbort();
+      return;
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const timeoutErr = new ApiError('读取请求体超时', 408);
+        timeoutErr.closeConnection = true;
+        finish(timeoutErr);
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, signal = null) {
   const contentType = String((req.headers && req.headers['content-type']) || '')
     .split(';', 1)[0].trim().toLowerCase();
   if (contentType !== 'application/json' && !/^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(contentType)) {
@@ -581,7 +675,7 @@ async function readJsonBody(req) {
     if (typeof req.resume === 'function') req.resume();
     throw new ApiError('Content-Type 必须为 application/json', 415);
   }
-  const buf = await readBody(req);
+  const buf = await readBody(req, 1 << 20, signal);
   if (!buf.length) return {};
   let value;
   try {
@@ -1070,6 +1164,9 @@ function linkedTimeoutSignal(timeoutMs, parentSignal) {
   }, ms);
   return {
     signal: controller.signal,
+    disarmTimeout() {
+      clearTimeout(timer);
+    },
     cleanup() {
       clearTimeout(timer);
       if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
@@ -1200,8 +1297,9 @@ async function fetchImageResponse(urlStr, timeoutMs, dnsLookup, clientSignal, tr
     if (remaining <= 0) throw new ApiError('图片获取超时', 504);
     // 紧邻 fetch 对每一跳的当前 DNS A/AAAA 做非公网拒绝。
     const dnsStarted = Date.now();
+    let validatedAddresses;
     try {
-      await assertPublicUrl(current, effectiveLookup, remaining, clientSignal);
+      validatedAddresses = await assertPublicUrl(current, effectiveLookup, remaining, clientSignal);
     } catch (error) {
       if (error && !error.imageFailureType && /DNS|解析|地址族/.test(String(error.message || ''))) {
         error.imageFailureType = 'dns';
@@ -1221,6 +1319,8 @@ async function fetchImageResponse(urlStr, timeoutMs, dnsLookup, clientSignal, tr
         signal: linked.signal,
         redirect: 'manual',
         jmwLookup: effectiveLookup,
+        jmwValidatedAddresses: validatedAddresses,
+        jmwValidatedHost: current.hostname.replace(/^\[|\]$/g, '').toLowerCase(),
         jmwTrace: trace,
       });
     } catch (e) {
@@ -1237,7 +1337,13 @@ async function fetchImageResponse(urlStr, timeoutMs, dnsLookup, clientSignal, tr
       current = validateImageUrl(new URL(location, current));
       continue;
     }
-    return { response, finalUrl: current, signal: linked.signal, cleanup: linked.cleanup };
+    return {
+      response,
+      finalUrl: current,
+      signal: linked.signal,
+      disarmTimeout: linked.disarmTimeout,
+      cleanup: linked.cleanup,
+    };
   }
   throw taggedImageError('图片重定向次数过多', 502, 'redirect');
 }
@@ -1330,6 +1436,7 @@ async function sendUpstreamImage(
   requestSignal,
   drainTimeoutMs = IMAGE_DRAIN_TIMEOUT,
   cacheKey = '',
+  streamOptions = {},
 ) {
   const { mime } = await rasterResponseInfo(response);
   const reader = response.body.getReader();
@@ -1337,11 +1444,14 @@ async function sendUpstreamImage(
   let cacheable = !!(cacheKey && MAX_IMAGE_CACHE_BYTES > 0 && MAX_IMAGE_CACHE_ENTRY_BYTES > 0);
   const cacheChunks = [];
   let cacheTotal = 0;
+  const chunkTimeoutMs = Math.max(0, Number(streamOptions && streamOptions.chunkTimeoutMs) || 0);
+  const deadlineAt = Math.max(0, Number(streamOptions && streamOptions.deadlineAt) || 0);
   let clientClosed = res.destroyed || isClientDisconnectError(requestSignal && requestSignal.reason);
   const onClose = () => {
     if (res.writableEnded) return;
-    clientClosed = true;
     const trace = imageTrace(res);
+    if (trace && trace.server_aborted) return;
+    clientClosed = true;
     if (trace) trace.client_aborted = true;
     reader.cancel().catch(() => {});
   };
@@ -1349,9 +1459,29 @@ async function sendUpstreamImage(
     if (isClientDisconnectError(requestSignal.reason)) {
       clientClosed = true;
       const trace = imageTrace(res);
-      if (trace) trace.client_aborted = true;
+      if (trace && !trace.server_aborted) trace.client_aborted = true;
     }
     reader.cancel().catch(() => {});
+  };
+  const readChunkWithBudget = async () => {
+    const now = Date.now();
+    if (deadlineAt > 0 && now >= deadlineAt) {
+      throw taggedImageError('图片流传输超过总时间预算', 504, 'timeout');
+    }
+    const budgetMs = deadlineAt > 0 && chunkTimeoutMs > 0
+      ? Math.max(1, Math.min(chunkTimeoutMs, deadlineAt - now))
+      : (chunkTimeoutMs > 0 ? chunkTimeoutMs : (deadlineAt > 0 ? Math.max(1, deadlineAt - now) : 0));
+    if (!budgetMs) return reader.read();
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(taggedImageError('读取上游图片超时', 504, 'timeout')), budgetMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([reader.read(), timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
   res.once('close', onClose);
   if (requestSignal) requestSignal.addEventListener('abort', onAbort, { once: true });
@@ -1362,7 +1492,7 @@ async function sendUpstreamImage(
       return;
     }
     throwIfAborted(requestSignal);
-    // 先读一块：如果上游在任何字节前就失败，仍能返回结构化 502。
+    // 先读一块：如果上游在任何字节前就失败，仍能返回结构化 502/换线。
     let part = await reader.read();
     throwIfAborted(requestSignal);
     if (clientClosed) return;
@@ -1374,6 +1504,10 @@ async function sendUpstreamImage(
         await reader.cancel();
         throw taggedImageError(`图片超过 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)} MiB 上限`, 413, 'too_large');
       }
+    }
+    // 首包与首块数据已到达：解除连接/首包 8s 定时器，后续流式正文改按每块空闲超时与总预算控制。
+    if (streamOptions && typeof streamOptions.onFirstChunk === 'function') {
+      streamOptions.onFirstChunk();
     }
 
     res.writeHead(200, baseHeaders({
@@ -1398,7 +1532,7 @@ async function sendUpstreamImage(
         }
       }
       if (!res.write(chunk)) await waitForDrain(res, requestSignal, drainTimeoutMs);
-      part = await reader.read();
+      part = await readChunkWithBudget();
       throwIfAborted(requestSignal);
       if (clientClosed) return;
       if (!part.done) {
@@ -1691,6 +1825,11 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         await sendUpstreamImage(
           res, response, cacheDays, fetched.signal, IMAGE_DRAIN_TIMEOUT,
           cacheKeyForFetchedImage(cacheKey, fetched.finalUrl),
+          {
+            onFirstChunk: () => fetched.disarmTimeout?.(),
+            chunkTimeoutMs: IMAGE_STREAM_IDLE_TIMEOUT,
+            deadlineAt: deadline,
+          },
         );
         markImageHostHealthy(host);
         hostHealthy = true;
@@ -1702,6 +1841,7 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         lastStatus = imageErrorStatus(error);
         noteImageFailure(res, error);
         if (res.headersSent) {
+          if (trace) trace.server_aborted = true;
           if (isTransientImageFailure(error)) markImageHostFailed(host, error);
           if (!res.destroyed) res.destroy();
           return;
@@ -1731,7 +1871,10 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
     if (!res.headersSent) sendJson(res, imageErrorStatus(error), {
       error: publicErrorMessage(error, '图片获取失败'),
     });
-    else res.destroy();
+    else {
+      if (trace) trace.server_aborted = true;
+      res.destroy();
+    }
   } finally {
     if (cacheFlight) finishImageCacheFlight(cacheKey, cacheFlight, getImageCache(cacheKey));
   }
@@ -1805,6 +1948,11 @@ async function proxyImagePath(res, p, clientSignal) {
         await sendUpstreamImage(
           res, response, 1, fetched.signal, IMAGE_DRAIN_TIMEOUT,
           cacheKeyForFetchedImage(cacheKey, fetched.finalUrl),
+          {
+            onFirstChunk: () => fetched.disarmTimeout?.(),
+            chunkTimeoutMs: IMAGE_STREAM_IDLE_TIMEOUT,
+            deadlineAt: deadline,
+          },
         );
         markImageHostHealthy(host);
         hostHealthy = true;
@@ -1814,6 +1962,7 @@ async function proxyImagePath(res, p, clientSignal) {
         if ((clientSignal && clientSignal.aborted) || isClientDisconnectError(e) || res.destroyed) return;
         // 流式转发已发出 200 后无法再切换域名或改写 JSON 错误。
         if (res.headersSent) {
+          if (trace) trace.server_aborted = true;
           noteImageFailure(res, e);
           if (isTransientImageFailure(e)) markImageHostFailed(host, e);
           if (!res.destroyed) res.destroy();
@@ -1917,7 +2066,9 @@ async function api(req, res, u, requestSignal) {
   const q = u.searchParams;
   // /api/auth 在口令验证前调用；/api/img 只依赖站点门禁和服务端图片白名单。
   // 两者都不创建 JM Session，避免首屏并发图片生成大量空 jmw_sid 文件。
-  const stateless = route === '/auth' || route === '/img' || route === '/translation/page' || route === '/analytics';
+  const stateless = route === '/auth' || route === '/img'
+    || route === '/translation/page' || route === '/translation/job'
+    || route === '/analytics' || route === '/analytics/event';
   const jar = stateless ? { cookiesByOrigin: {}, user: null, apiHost: '' } : ensureJar(req, res);
   if (route === '/me') ensureVisitor(req, res);
 
@@ -2067,13 +2218,17 @@ async function api(req, res, u, requestSignal) {
     }
     case '/analytics/event': {
       if (!rateLimit(`analytics-write:${clientIp(req)}`, 300, 60000) || !rateLimit('analytics-write:global', 3000, 60000)) return sendJson(res, 429, { error: '统计上报过于频繁' });
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, requestSignal);
       if (!['page', 'active', 'comic'].includes(body.kind)) return sendJson(res, 400, { error: '统计事件无效' });
       const visitor = ensureVisitor(req, res);
       if (!rateLimit(`analytics-visitor:${visitor.id}`, 120, 60000)) return sendJson(res, 429, { error: '统计上报过于频繁' });
       const comic = body.kind === 'comic' ? analytics.verifyProof(body.proof, visitor.id) : null;
       if (body.kind === 'comic' && !comic) return sendJson(res, 400, { error: '浏览凭据无效或已过期' });
-      const uid = sessions.hasUpstreamAuth(jar) ? String(jar.user?.uid || jar.user?.id || jar.user?.user_id || '') : '';
+      // 只读取已有会话以归并账号统计，不为无 Cookie 上报请求创建空会话文件。
+      const existingSid = getCookie(req, 'jmw_sid');
+      const existingJar = existingSid ? sessions.loadJar(existingSid) : null;
+      const uid = sessions.hasUpstreamAuth(existingJar)
+        ? String(existingJar.user?.uid || existingJar.user?.id || existingJar.user?.user_id || '') : '';
       const accepted = analytics.record({ visitorId: visitor.id, uid, kind: body.kind, comic });
       return sendJson(res, 200, { ok: true, accepted });
     }
@@ -2498,7 +2653,7 @@ async function api(req, res, u, requestSignal) {
             // 上游返回异常页面属上游问题，按 502 返回而非 500 内部错误
             throw new ApiError(e.message || '解析章节 HTML 失败', 502);
           }
-          if (result.imghost) settings.addImageHost(result.imghost);
+          if (result.imghost) sanitizeParsedChapterHost(result);
           return result;
         },
         { staleMs: CHAPTER_CACHE_STALE_MS },
@@ -2549,7 +2704,27 @@ async function api(req, res, u, requestSignal) {
     }
 
     case '/translation/page':
+      if (!rateLimit(`translation:${clientIp(req)}`, 180, 60_000) ||
+          !rateLimit('translation:global', 1200, 60_000)) {
+        if (typeof req.resume === 'function') req.resume();
+        return sendJson(res, 429, {
+          status: 'busy',
+          error: 'translation_rate_limited',
+          retryAfterMs: 2000,
+        }, { 'Retry-After': '2' });
+      }
       return await translationProxy.handle({ req, res, u, requestSignal, clientKey: clientIp(req) });
+
+    case '/translation/job':
+      if (!rateLimit(`translation-job:${clientIp(req)}`, 600, 60_000) ||
+          !rateLimit('translation-job:global', 4000, 60_000)) {
+        return sendJson(res, 429, {
+          status: 'busy',
+          error: 'translation_rate_limited',
+          retryAfterMs: 1000,
+        }, { 'Retry-After': '1' });
+      }
+      return await translationProxy.handleJob({ req, res, u, requestSignal, clientKey: clientIp(req) });
 
     /* ---- 高级功能 ---- */
     case '/ai/config':
@@ -2732,6 +2907,7 @@ async function serveStatic(req, res, u) {
       ETag: entry.etag,
     };
     if (COMPRESSIBLE_EXTS.has(entry.ext)) common.Vary = 'Accept-Encoding';
+    if (entry.ext === '.html') common['Content-Security-Policy'] = cspWithScriptHashes(entry.inlineScriptHashes);
     if (etagMatches(req.headers['if-none-match'], entry.etag)) {
       res.writeHead(304, baseHeaders(common));
       return res.end();
@@ -2746,7 +2922,6 @@ async function serveStatic(req, res, u) {
       'Content-Length': body.length,
     });
     if (encoded) headers['Content-Encoding'] = encoding;
-    if (entry.ext === '.html') headers['Content-Security-Policy'] = cspWithScriptHashes(entry.inlineScriptHashes);
     // HEAD 返回与 GET 相同的元数据（含编码后的长度），但不发送实体。
     res.writeHead(200, headers);
     return res.end(req.method === 'HEAD' ? undefined : body);
@@ -2779,11 +2954,12 @@ async function serveStatic(req, res, u) {
 /* ----------------------------- 服务器 ----------------------------- */
 
 function imageCompletionMeta(trace, res, started, clientClosed = false) {
-  if (clientClosed) {
+  if (clientClosed && !trace.server_aborted) {
     trace.client_aborted = true;
     if (!trace.error_type) trace.error_type = 'client_aborted';
   }
-  const status = clientClosed && !res.headersSent ? 499 : Number(res.statusCode || 0);
+  const effectiveClientClosed = clientClosed && !trace.server_aborted;
+  const status = effectiveClientClosed && !res.headersSent ? 499 : Number(res.statusCode || 0);
   if (!trace.error_type && status >= 400) {
     trace.error_type = status === 401 ? 'access_auth' : status >= 500 ? 'upstream_error' : 'client_error';
   }
@@ -2904,7 +3080,7 @@ const server = http.createServer(async (req, res) => {
       features.addLog(level, message, meta);
     };
     res.once('finish', () => writeImageLog(false));
-    res.once('close', () => writeImageLog(!res.writableEnded));
+    res.once('close', () => writeImageLog(!res.writableEnded && !res.jmwImageTrace.server_aborted));
   } else {
     res.on('finish', () => {
       if (u.pathname.startsWith('/api/')) {
@@ -2981,8 +3157,23 @@ const server = http.createServer(async (req, res) => {
       if (!exposed) console.error(`[api] 内部错误 ${req.method} ${u.pathname}:`, e);
       // 只有显式标为可公开的 ApiError 才能回显；5xx 默认只保留在服务端诊断日志。
       const publicMessage = exposed ? (e.publicMessage || e.message || '请求处理失败') : '服务器内部错误';
-      if (!res.headersSent) sendJson(res, status, { error: publicMessage });
-      else res.end();
+      if (!res.headersSent) {
+        const closeConn = status === 413 || status === 408 || e?.closeConnection === true;
+        if (closeConn) {
+          res.once('finish', () => { try { req.destroy(); } catch (_) {} });
+        }
+        sendJson(res, status, { error: publicMessage }, closeConn ? { Connection: 'close' } : {});
+      } else {
+        // 已发出流式响应头（如 SSE 或大流）后中途异常：避免以正常 EOF 静默截断，
+        // 若为 SSE 则补充显式错误事件帧后关闭连接，让前端能识别未完成流。
+        const sentType = typeof res.getHeader === 'function' ? String(res.getHeader('Content-Type') || '') : '';
+        if (/^text\/event-stream\b/i.test(sentType) && !res.writableEnded && !res.destroyed) {
+          try {
+            res.write(`event: error\ndata: ${JSON.stringify({ error: publicMessage })}\n\n`);
+          } catch (_) {}
+        }
+        if (!res.destroyed) res.destroy();
+      }
     } finally {
       clientAbort.cleanup();
       if (req.jmwJar) {
@@ -3032,14 +3223,24 @@ let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`\n收到 ${signal}，正在保存状态…`);
+  console.log(`\n收到 ${signal}，正在排空连接并保存状态…`);
+  setTimeout(() => process.exit(0), 5000).unref();
+  if (imageStatsTimer) { clearInterval(imageStatsTimer); imageStatsTimer = null; }
+  if (feedWarmTimer) { clearInterval(feedWarmTimer); feedWarmTimer = null; }
+  try { chapterAi.stop(); } catch (_) {}
+  try { server.closeIdleConnections?.(); } catch (_) {}
+  if (server.listening) {
+    await Promise.race([
+      new Promise((resolve) => server.close(() => resolve())),
+      new Promise((resolve) => setTimeout(resolve, 2500).unref()),
+    ]);
+  }
   try { flushImageStats(); } catch (_) {}
-  try { chapterAi.stop(); chapterAi.flushSync(); } catch (_) {}
+  try { chapterAi.flushSync(); } catch (_) {}
   try { sessions.flushAll(); } catch (_) {}
   try { settings.flushNow(); } catch (_) {}
-  setTimeout(() => process.exit(0), 3000).unref();
   try { await analytics.close(); } catch (_) {}
-  server.close(() => process.exit(0));
+  process.exit(0);
 }
 if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));

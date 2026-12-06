@@ -67,3 +67,12 @@ def test_unchanged_webp_is_returned_byte_for_byte():
     assert stats.edits == 0
     assert stats.encode_ms == 0
     assert output == source
+
+
+def test_ocr_repairs_preserve_legitimate_words():
+    pipeline = TranslationPipeline()
+    assert pipeline._translate("檸檬茶與花瓣") == "柠檬茶与花瓣"
+    assert pipeline._translate("怎檬做") == "怎样做"
+    assert pipeline._translate("怎麼瓣") == "怎么办"
+    assert pipeline._translate("怎魔瓣") == "怎么办"
+    assert pipeline._translate("老檬子") == "老样子"

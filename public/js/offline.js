@@ -898,6 +898,8 @@ export function mountOfflineReader(root, aid, photoId, options = {}) {
   pages.addEventListener('scroll', onScroll, { passive: true });
 
   const keyHandler = (event) => {
+    if (typeof document !== 'undefined' && document.documentElement?.dataset?.appLocked === '1') return;
+    if (event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName)) return;
     if (event.key === 'Escape') close();
     if (state.mode === 'page' && (event.key === 'ArrowRight' || event.key === 'PageDown')) setPage(state.page + 1);
     if (state.mode === 'page' && (event.key === 'ArrowLeft' || event.key === 'PageUp')) setPage(state.page - 1);

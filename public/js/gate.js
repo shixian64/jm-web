@@ -34,7 +34,7 @@ export function passwordGate(onSuccess) {
 
   const overlay = h('div', {
     role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId, tabindex: '-1',
-    style: 'position:fixed;inset:0;z-index:300;overflow-y:auto;overscroll-behavior:contain;background:var(--bg);display:flex;justify-content:center;padding:max(20px,var(--safe-top)) max(16px,var(--safe-right)) max(20px,var(--safe-bottom)) max(16px,var(--safe-left))',
+    style: 'position:fixed;inset:0;z-index:11200;overflow-y:auto;overscroll-behavior:contain;background:var(--bg);display:flex;justify-content:center;padding:max(20px,var(--safe-top)) max(16px,var(--safe-right)) max(20px,var(--safe-bottom)) max(16px,var(--safe-left))',
     onkeydown: (e) => {
       if (e.key !== 'Tab') return;
       const focusable = [input, btn].filter((el) => !el.disabled);

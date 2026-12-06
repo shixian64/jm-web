@@ -97,6 +97,7 @@ export function createNavigationCache({ now = Date.now, maxEntries = 48, maxByte
   async function read(key, loader, {
     signal, freshMs = 60_000, maxAgeMs = 600_000, force = false,
     onUpdate, onError, validate = () => true,
+    equals = (a, b) => JSON.stringify(a) === JSON.stringify(b),
   } = {}) {
     if (signal?.aborted) throw navigationAbortError();
     const hit = force ? null : get(key, maxAgeMs);
@@ -112,7 +113,7 @@ export function createNavigationCache({ now = Date.now, maxEntries = 48, maxByte
     if (!hit) return refresh();
     if (now() - hit.timestamp >= freshMs) {
       refresh().then((value) => {
-        if (!signal?.aborted && token === epoch && JSON.stringify(value) !== JSON.stringify(hit.value)) onUpdate?.(value);
+        if (!signal?.aborted && token === epoch && !equals(value, hit.value)) onUpdate?.(value);
       }).catch((error) => {
         if (!signal?.aborted && error.name !== 'AbortError') onError?.(error);
       });

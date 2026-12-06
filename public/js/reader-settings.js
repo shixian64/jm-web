@@ -133,6 +133,10 @@ export function createReaderSettings(options) {
   autoHide.addEventListener('change', () => options.onSetting('readerToolbarAutoHide', autoHide.checked));
   const memoryOpt = h('input', { type: 'checkbox', class: 'r-switch', 'aria-label': '阅读图片内存优化' });
   memoryOpt.addEventListener('change', () => options.onSetting('readMemoryOptEnabled', memoryOpt.checked));
+  const pageTranslation = h('input', { type: 'checkbox', class: 'r-switch', 'aria-label': '页面嵌字翻译' });
+  pageTranslation.addEventListener('change', () => options.onSetting('readTranslationEnabled', pageTranslation.checked));
+  const translationRow = switchRow('页面翻译（实验）', '服务端启用翻译时按需转换漫画文字', pageTranslation);
+  translationRow.hidden = true;
   const decodeConcurrency = h('select', { class: 'r-setting-select', 'aria-label': '图片解码并发数' },
     ...[1, 2, 3, 4].map((value) => h('option', { value: String(value) }, `${value} 路`)),
   );
@@ -208,6 +212,7 @@ export function createReaderSettings(options) {
         rangeRow('阅读亮度', brightness, brightnessValue),
         switchRow('显示页码', '在图片角落显示当前页', showPageNumber),
         switchRow('保持屏幕常亮', '浏览器支持时使用 Wake Lock', keepAwake),
+        translationRow,
       ),
       h('section', { class: 'r-setting-section' },
         h('h4', null, '操作'),
@@ -279,6 +284,10 @@ export function createReaderSettings(options) {
     brightnessValue.textContent = followBrightness.checked ? '系统' : `${brightness.value}%`;
     showPageNumber.checked = s.showPageNumber !== false;
     keepAwake.checked = s.keepAwake !== false;
+    const canTranslate = s.translationAvailable === true && s.offline !== true;
+    translationRow.hidden = !canTranslate;
+    pageTranslation.disabled = !canTranslate;
+    pageTranslation.checked = canTranslate && s.readTranslationEnabled === true;
     supportZoom.checked = s.supportZoom !== false;
     autoHide.checked = s.readerToolbarAutoHide !== false;
     memoryOpt.checked = s.readMemoryOptEnabled === true;

@@ -913,6 +913,22 @@ export function favoritesView(root, params, ctx) {
     manageBar.replaceChildren(create, rename, remove);
   }
 
+  let localMutationDepth = 0;
+  function pruneSnapshotItems(removedIds) {
+    if (!removedIds.length || !rawPages.length) return;
+    const dropSet = new Set(removedIds.map(String));
+    rawPages = rawPages.map((res) => {
+      if (!res?.data || !Array.isArray(res.data.list)) return res;
+      return {
+        ...res,
+        data: {
+          ...res.data,
+          list: res.data.list.filter((it) => !dropSet.has(itemIdText(it))),
+        },
+      };
+    });
+  }
+
   function updateSelectionBar() {
     if (!selected.size) {
       selectionBar.hidden = true;
@@ -935,22 +951,31 @@ export function favoritesView(root, params, ctx) {
         let cloud = 0;
         let session = 0;
         const movedIds = [];
-        for (const id of [...selected]) {
-          try {
-            const result = await api.favoriteFolder('move', target[0], '', id);
-            if (result?.scope === 'cloud') cloud++; else session++;
-            success++;
-            movedIds.push(id);
+        localMutationDepth++;
+        try {
+          for (const id of [...selected]) {
+            try {
+              const result = await api.favoriteFolder('move', target[0], '', id);
+              if (result?.scope === 'cloud') cloud++; else session++;
+              success++;
+              movedIds.push(id);
+            }
+            catch (_) { /* 汇总提示，继续处理其他项 */ }
           }
-          catch (_) { /* 汇总提示，继续处理其他项 */ }
+        } finally {
+          localMutationDepth = Math.max(0, localMutationDepth - 1);
         }
         const scopeText = cloud && session
           ? `（云端 ${cloud}，仅本会话 ${session}）`
           : (cloud ? '（已同步云端）' : '（仅本会话）');
         toast(`已移动 ${success}/${selected.size} 项到 ${target[1]}${scopeText}`);
-        if (folderId !== '0') {
+        if (folderId !== '0' && movedIds.length) {
           movedIds.forEach(dropFavoriteCard);
+          pruneSnapshotItems(movedIds);
         }
+        cacheToken = navigationState.token();
+        cacheRevision = undefined;
+        saveSnapshot();
         selected.clear();
         updateSelectionBar();
         filterCards();
@@ -968,13 +993,24 @@ export function favoritesView(root, params, ctx) {
         if (!ok) return;
         unfavorite.disabled = true;
         let success = 0;
-        for (const id of [...selected]) {
-          try {
-            await api.favorite(id);
-            dropFavoriteCard(id);
-            success++;
-          } catch (_) { /* 汇总提示 */ }
+        const removedIds = [];
+        localMutationDepth++;
+        try {
+          for (const id of [...selected]) {
+            try {
+              await api.favorite(id);
+              dropFavoriteCard(id);
+              removedIds.push(id);
+              success++;
+            } catch (_) { /* 汇总提示 */ }
+          }
+        } finally {
+          localMutationDepth = Math.max(0, localMutationDepth - 1);
         }
+        if (removedIds.length) pruneSnapshotItems(removedIds);
+        cacheToken = navigationState.token();
+        cacheRevision = undefined;
+        saveSnapshot();
         selected.clear();
         toast(`已取消收藏 ${success} 项`);
         updateSelectionBar();
@@ -1040,7 +1076,10 @@ export function favoritesView(root, params, ctx) {
         h('div', { class: 'favorite-filter-actions' }, logic,
           h('button', { class: 'btn', type: 'button', onclick: async (event) => {
             const button = event.currentTarget; button.disabled = true; button.textContent = '正在加载全部收藏…';
-            try { await list?.loadAll(500); button.textContent = '已加载完整收藏'; }
+            try {
+              const allRes = await list?.loadAll(500);
+              button.textContent = allRes?.finished === false ? '已加载前 500 页' : '已加载完整收藏';
+            }
             catch (_) { button.textContent = '加载全部后筛选'; }
             finally { button.disabled = false; renderFacets(); filterCards(); }
           } }, '加载全部'),
@@ -1265,7 +1304,10 @@ export function favoritesView(root, params, ctx) {
       backgroundController.abort();
       page.replaceChildren(loadingBox());
       ctx?.refresh?.();
-    } else if (reason === 'favorites') showUpdate();
+    } else if (reason === 'favorites') {
+      if (localMutationDepth > 0) cacheToken = navigationState.token();
+      else showUpdate();
+    }
     else if (reason === 'album') cacheToken = navigationState.token();
   });
   queueMicrotask(() => { if (!inactive()) revalidateSnapshot(); });

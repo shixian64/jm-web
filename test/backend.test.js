@@ -1498,6 +1498,19 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     assert.ok(logResult.logs.some((x) => /DELETE \/api\/logs -> 200/.test(x.message)));
     assert.ok(!logResult.logs.some((x) => /GET \/api\/config -> 200/.test(x.message)));
 
+    // 无 Cookie 的统计上报属于无状态接口：不得签发新 jmw_sid，也不得落盘空会话文件。
+    sessions.flushAll();
+    const countBeforeStateless = sessionFileCount();
+    const statelessAnalytics = await originalFetch(`http://127.0.0.1:${port}/api/analytics/event`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'album_view', aid: '123' }),
+    });
+    await statelessAnalytics.arrayBuffer();
+    assert.strictEqual(statelessAnalytics.headers.get('set-cookie'), null, '无状态统计接口不得签发新会话 Cookie');
+    sessions.flushAll();
+    assert.strictEqual(sessionFileCount(), countBeforeStateless, '无状态统计请求不得新增会话文件');
+
     await closeServer();
 
     // 配置 ACCESS_PASSWORD 后，运维接口必须先通过口令；通过口令的远端
@@ -2089,6 +2102,12 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     sessions.releaseJar(activeJar);
     sessions.destroyJar(activeJar.sid);
     assert.ok(sessionFileCount() <= 2000, `session files: ${sessionFileCount()}`);
+
+    // 空会话分层判定：本地收藏夹、隐藏历史或首选线路必须视作非空用户数据，不得被当作空壳会话优先淘汰。
+    assert.strictEqual(sessions.isEmptyJarData({}), true);
+    assert.strictEqual(sessions.isEmptyJarData({ favoriteFolders: [{ id: '1', name: '收藏' }] }), false);
+    assert.strictEqual(sessions.isEmptyJarData({ hiddenHistory: ['123'] }), false);
+    assert.strictEqual(sessions.isEmptyJarData({ apiHost: 'https://auth.example' }), false);
 
     console.log('backend security/regression all pass');
   } finally {

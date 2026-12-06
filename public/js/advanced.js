@@ -25,6 +25,10 @@ let storageReconcileTimer = null;
 const lockBackgroundState = new Map();
 
 function isolateLockBackground(on) {
+  if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+    if (on) document.documentElement.dataset.appLocked = '1';
+    else delete document.documentElement.dataset.appLocked;
+  }
   if (!on) {
     for (const [node, state] of lockBackgroundState) {
       node.inert = state.inert;
@@ -96,6 +100,9 @@ async function jsonRequest(path, options = {}) {
     const error = new Error(data?.error || `请求失败（${response.status}）`);
     error.status = response.status;
     error.needAuth = data?.needAuth === true;
+    if (response.status === 401 && error.needAuth && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jmw-access-required'));
+    }
     throw error;
   }
   return data;
@@ -146,8 +153,8 @@ function toggleRow(label, key, description = '') {
   input.addEventListener('change', () => {
     updateSetting({ [key]: input.checked });
     if (key === 'autoSignInEnabled') {
-      if (input.checked) runUnlockedTasks();
-      else autoSignInStarted = false;
+      if (input.checked && !unlockedTasksDeferred) runUnlockedTasks();
+      else if (!input.checked) autoSignInStarted = false;
     }
   });
   return h('label', { class: 'setting-row toggle-row' },
@@ -823,6 +830,7 @@ async function showLockGate({ forceRecovery = false } = {}) {
   document.body.append(lockOverlay);
   isolateLockBackground(true);
   lockOverlay.addEventListener('keydown', (event) => {
+    event.stopPropagation();
     if (event.key === 'Escape') { event.preventDefault(); return; }
     if (event.key !== 'Tab') return;
     const focusable = [...lockOverlay.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
@@ -881,7 +889,7 @@ async function decryptBackup(value, password) {
 function downloadJson(value, name) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
   const link = h('a', { href: url, download: name }); document.body.append(link); link.click(); link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 async function rebuildOfflineDownloads(requests) {
@@ -1240,23 +1248,39 @@ async function streamChat(messages, options, onDelta, signal) {
   });
   if (!response.ok) {
     let data = null; try { data = await response.json(); } catch (_) {}
+    if (response.status === 401 && data?.needAuth && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jmw-access-required'));
+    }
     throw new Error(data?.error || `AI 请求失败（${response.status}）`);
   }
   if (!response.body) throw new Error('浏览器不支持流式响应');
   const reader = response.body.getReader(); let buffer = '';
+  let currentEvent = '';
+  const handleLine = (line) => {
+    if (!line) { currentEvent = ''; return; }
+    if (line.startsWith('event:')) { currentEvent = line.slice(6).trim(); return; }
+    if (!line.startsWith('data:')) return;
+    const text = line.slice(5).trim();
+    if (!text || text === '[DONE]') return;
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) { return; }
+    if (currentEvent === 'error' || json?.error) {
+      const msg = typeof json?.error === 'string' ? json.error : (json?.error?.message || 'AI 流式响应中断');
+      throw new Error(msg);
+    }
+    const delta = json.choices?.[0]?.delta?.content ?? json.delta ?? '';
+    if (delta) onDelta(delta);
+  };
   while (true) {
-    const { done, value } = await reader.read(); if (done) break;
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += dec.decode();
+      if (buffer) buffer.split(/\r?\n/).forEach(handleLine);
+      break;
+    }
     buffer += dec.decode(value, { stream: true });
     const lines = buffer.split(/\r?\n/); buffer = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.startsWith('data:')) continue;
-      const text = line.slice(5).trim(); if (!text || text === '[DONE]') continue;
-      try {
-        const json = JSON.parse(text);
-        const delta = json.choices?.[0]?.delta?.content ?? json.delta ?? '';
-        if (delta) onDelta(delta);
-      } catch (_) {}
-    }
+    for (const line of lines) handleLine(line);
   }
 }
 
@@ -1845,8 +1869,23 @@ async function autoSignIn() {
     // 只有成功读取到当前账号的签到数据后才锁定本次启动任务；网络暂时失败或
     // 启动时尚未登录时，后续登录事件仍可再次触发自动签到。
     autoSignInStarted = true;
-    const records = Array.isArray(daily?.record) ? daily.record.flat() : [];
-    const today = records[new Date().getDate() - 1];
+    const records = (Array.isArray(daily?.record) ? daily.record.flat() : [])
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item));
+    const now = new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const todayKey = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    const parseDayKey = (raw) => {
+      const text = String(raw ?? '').trim();
+      if (!text) return '';
+      const full = text.match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);
+      if (full) return `${full[1]}-${pad2(full[2])}-${pad2(full[3])}`;
+      const md = text.match(/^(\d{1,2})[./-](\d{1,2})$/);
+      if (md) return `${now.getFullYear()}-${pad2(md[1])}-${pad2(md[2])}`;
+      return '';
+    };
+    const datedToday = records.find((item) => parseDayKey(item.date) === todayKey);
+    const hasDates = records.some((item) => parseDayKey(item.date));
+    const today = datedToday || (!hasDates ? records[now.getDate() - 1] : null);
     const signed = today?.signed === true || today?.signed === 1 || today?.signed === '1'
       || String(today?.signed).toLowerCase() === 'true';
     if (!locked && daily?.daily_id && !signed) await api.dailyCheck(me.uid, daily.daily_id);
@@ -1995,9 +2034,14 @@ function installAdvancedRuntimeListeners() {
     autoSignInStarted = false;
     if (!unlockedTasksDeferred) runUnlockedTasks();
   });
+  window.addEventListener('keydown', (event) => {
+    if (!locked) return;
+    if (lockOverlay && typeof Node !== 'undefined' && event.target instanceof Node && lockOverlay.contains(event.target)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
   window.addEventListener('storage', handleLockStorageEvent);
   syncSettingFromStorage(localStorage.getItem(SETTING_STORAGE_KEY));
-  showOnboarding();
   if (setting.appLockEnabled) showLockGate();
   document.addEventListener('paste', handleClipboardPaste);
   window.addEventListener('blur', () => { if (setting.privacyMode) document.documentElement.classList.add('window-blurred'); });
@@ -2019,6 +2063,11 @@ export function prepareAdvancedRuntime() {
 export function installAdvancedRuntime() {
   unlockedTasksDeferred = false;
   installAdvancedRuntimeListeners();
+  if (locked) {
+    window.addEventListener('jmw-local-unlocked', () => showOnboarding(), { once: true });
+  } else {
+    showOnboarding();
+  }
   runUnlockedTasks();
 }
 

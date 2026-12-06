@@ -29,6 +29,7 @@ const defaultSetting = {
   tapMode: 'default',
   readMemoryOptEnabled: false,
   readDecodeConcurrency: 2,
+  readTranslationEnabled: false,
   blockedTagList: [],
   blockedTagTemplateList: [],
   homeExcludedTags: [],
@@ -244,6 +245,8 @@ export function recordAlbumHistory(entry) {
 
 export function clearLocalHistory() {
   localStorage.removeItem(KEY.history);
+  localStorage.removeItem('jmw_reader_progress');
+  localStorage.removeItem('jmw_offline_history');
 }
 
 export function removeLocalHistory(aid, photoId) {
@@ -254,6 +257,22 @@ export function removeLocalHistory(aid, photoId) {
     return chapterId != null && String(item.photoId || '') !== chapterId;
   });
   writeJSON(KEY.history, list);
+  for (const progressKey of ['jmw_reader_progress', 'jmw_offline_history']) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(progressKey) || 'null');
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      let changed = false;
+      for (const [k, rec] of Object.entries(raw)) {
+        const matchAid = String(rec?.aid || k.split(':', 1)[0] || '') === albumId;
+        const matchChapter = chapterId == null || String(rec?.photoId || k.split(':')[1] || '') === chapterId;
+        if (matchAid && matchChapter) {
+          delete raw[k];
+          changed = true;
+        }
+      }
+      if (changed) localStorage.setItem(progressKey, JSON.stringify(raw));
+    } catch (_) {}
+  }
 }
 
 /* ---- 搜索历史 ---- */

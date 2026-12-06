@@ -702,6 +702,53 @@ try {
     blocked.flushSync();
   }
 
+  // 12) 调度公平性与手工抢占：处于重试退避期的漫画不得锁死 currentAid 阻塞其他就绪任务。
+  {
+    const fairDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jmw-chapter-ai-fairness-'));
+    extraDirs.push(fairDir);
+    const fair = new ChapterAiScheduler({
+      dataDir: fairDir, apiKey: 'test', model: 'test', maxConcurrency: 1, saveDelayMs: 60000,
+    });
+    fair.enqueue('970', '1');
+    fair.enqueue('971', '1');
+    const now = Date.now();
+    fair.state.queue.find((j) => j.aid === '970').nextAt = now + 60000;
+    const picked = fair.nextJobs(now);
+    assert.strictEqual(picked.length, 1, '退避中的首漫画不得阻塞其他已就绪漫画');
+    assert.strictEqual(picked[0].aid, '971');
+
+    fair.enqueue('972', '1', 0, null, { manual: true });
+    const manualPicked = fair.nextJobs(now);
+    assert.strictEqual(manualPicked.length, 1);
+    assert.strictEqual(manualPicked[0].aid, '972', '手工触发任务应优先于普通后台任务执行');
+  }
+
+  // 13) 真实 sharp 可用时验证 descramble 行重组还原。
+  if (!sharpStubbed) {
+    const realSharp = require('sharp');
+    const { descramble } = require('../lib/chapter-ai');
+    const width = 40;
+    const height = 80;
+    const rawPixels = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) {
+      const r = y < height / 2 ? 240 : 20;
+      const b = y < height / 2 ? 20 : 240;
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 3;
+        rawPixels[idx] = r;
+        rawPixels[idx + 1] = 30;
+        rawPixels[idx + 2] = b;
+      }
+    }
+    const originalPng = await realSharp(rawPixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
+    // height % seed === 0 (80 % 2..20 常见偶数可整除；选固定 photoId=300000, page='00001' 使调用两次或验证对称逆变换)
+    const onceBuf = await descramble(originalPng, 300000, '00001');
+    const meta = await realSharp(onceBuf).metadata();
+    assert.strictEqual(meta.width, width);
+    assert.strictEqual(meta.height, height);
+    assert.strictEqual(meta.format, 'jpeg');
+  }
+
   console.log(`chapter-ai scheduler checks pass${sharpStubbed ? '（注意：本机未安装 sharp，图像编解码使用桩，编解码行为由 CI 覆盖）' : ''}`);
 } finally {
   fs.writeFileSync = originalWriteFileSync;

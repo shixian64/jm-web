@@ -87,13 +87,34 @@ function identityOf(user) {
 async function request(path, opts = {}) {
   const requestEpoch = identityEpoch;
   let res;
+  let fallbackCleanup = null;
   try {
     const { signal: callerSignal, ...fetchOpts } = opts;
     const hasAbortSignal = typeof AbortSignal !== 'undefined';
     const timeoutSignal = hasAbortSignal && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(60000) : null;
-    const signal = callerSignal && timeoutSignal && hasAbortSignal && typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([callerSignal, timeoutSignal])
-      : (callerSignal || timeoutSignal || undefined);
+    let signal;
+    if (callerSignal && timeoutSignal) {
+      if (typeof AbortSignal.any === 'function') {
+        signal = AbortSignal.any([callerSignal, timeoutSignal]);
+      } else {
+        const combined = new AbortController();
+        const onCallerAbort = () => combined.abort(callerSignal.reason);
+        const onTimeoutAbort = () => combined.abort(timeoutSignal.reason);
+        if (callerSignal.aborted) onCallerAbort();
+        else if (timeoutSignal.aborted) onTimeoutAbort();
+        else {
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+          timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+          fallbackCleanup = () => {
+            callerSignal.removeEventListener('abort', onCallerAbort);
+            timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+          };
+        }
+        signal = combined.signal;
+      }
+    } else {
+      signal = callerSignal || timeoutSignal || undefined;
+    }
     res = await fetch('/api' + path, {
       headers: { 'Content-Type': 'application/json', 'X-JMW-Data-Source': selectedDataSource() },
       ...fetchOpts,
@@ -103,6 +124,8 @@ async function request(path, opts = {}) {
   } catch (e) {
     if (e && e.name === 'AbortError') throw e;
     throw new Error('网络错误：' + (e.name === 'TimeoutError' ? '请求超时' : e.message));
+  } finally {
+    if (fallbackCleanup) fallbackCleanup();
   }
   let json = null;
   try { json = await res.json(); } catch (_) {}
@@ -138,8 +161,16 @@ export { request as apiRequest };
 // 会各自创建并持久化一个会话，留下孤儿会话文件。
 const BOOT_SEEN_KEY = 'jmw_boot_seen';
 let bootHomePrefetch = null;
+let bootMePrefetch = null;
 export function markBootSeen() {
   try { localStorage.setItem(BOOT_SEEN_KEY, '1'); } catch (_) {}
+}
+export function primeBootMe(value) {
+  if (value && typeof value === 'object') {
+    lastIdentity = identityOf(value.user);
+    bootMePrefetch = { value, epoch: identityEpoch, at: Date.now() };
+  }
+  return value;
 }
 export function prefetchBootHome() {
   if (bootHomePrefetch || typeof fetch !== 'function') return;
@@ -197,6 +228,12 @@ export const api = {
   },
 
   me: async (signal) => {
+    const prefetched = bootMePrefetch;
+    bootMePrefetch = null;
+    if (prefetched && prefetched.epoch === identityEpoch && Date.now() - prefetched.at <= 15_000) {
+      if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
+      return prefetched.value;
+    }
     const token = identityEpoch;
     const value = await request('/me', { signal });
     if (token !== identityEpoch) throw navigationAbortError();
@@ -224,7 +261,12 @@ export const api = {
   album: (id, signal) => request(`/album?id=${id}`, { signal }),
   cachedAlbum: (id, signal, options = {}) => navigationCache.read(
     albumCacheKey(id), (sharedSignal) => request(`/album?id=${id}`, { signal: sharedSignal }),
-    { ...options, signal, validate: (value) => value?.data && typeof value.data === 'object' && !Array.isArray(value.data) },
+    {
+      ...options,
+      signal,
+      validate: (value) => value?.data && typeof value.data === 'object' && !Array.isArray(value.data),
+      equals: (a, b) => JSON.stringify(a?.data ?? a) === JSON.stringify(b?.data ?? b),
+    },
   ),
   chapter: (id, shunt, signal) => request(`/chapter?id=${id}&shunt=${shunt || 1}`, { signal }),
   // 仅预热服务端章节缓存；服务端不计热度、不签发阅读凭证。
@@ -384,7 +426,7 @@ export function chapterImgSrc(url) {
 
 // 浏览器直连的图片 CDN 白名单：须与服务端 CSP connect-src（server.js IMAGE_DIRECT_CSP_SOURCES）
 // 一致，且是服务端 isKnownImageHost 的子集。不在名单内的地址只走同源代理。
-const DIRECT_IMAGE_HOST_RE = /^(?:(?:cdn-msp\d*|tencent)\.jmapiproxy[1-5]\.cc|cdn-msp\d*\.jmapinodeudzn\.net|(?:cdn-msp\d*|tencent)\.jmdanjonproxy\.(?:vip|xyz))$/;
+const DIRECT_IMAGE_HOST_RE = /^(?:(?:cdn-msp\d*|tencent)\.jmapiproxy[1-5]\.cc|(?:cdn-msp\d*|tencent)\.jmapinodeudzn\.net|(?:cdn-msp\d*|tencent)\.jmdanjonproxy\.(?:vip|xyz))$/;
 
 /** 章节图片的直连地址；不满足 https、白名单主机、/media/ 路径时返回空串。 */
 export function chapterImgDirectSrc(url) {

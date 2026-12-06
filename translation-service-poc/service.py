@@ -107,6 +107,7 @@ class ServiceConfig:
     inline_wait_ms: int = 1800
     job_ttl_seconds: int = 3600
     result_max_age_seconds: int = 86400
+    max_cache_bytes: int = 2 * 1024 * 1024 * 1024
     service_token: str = ""
     # 连接级准入在上传之前：max_inflight 只统计已提交任务，无法阻止大量
     # 并发慢速上传占满内存；上传闸门先于读取请求体获取。
@@ -146,7 +147,8 @@ class ServiceConfig:
             inline_wait_ms=integer("TRANSLATION_INLINE_WAIT_MS", 1800, 0, 5000),
             job_ttl_seconds=integer("TRANSLATION_JOB_TTL_SECONDS", 3600, 60, 7 * 24 * 3600),
             result_max_age_seconds=integer("TRANSLATION_RESULT_MAX_AGE_SECONDS", 86400, 60, 30 * 24 * 3600),
-            service_token=os.getenv("TRANSLATION_SERVICE_TOKEN", ""),
+            max_cache_bytes=integer("TRANSLATION_MAX_CACHE_BYTES", 2 * 1024 * 1024 * 1024, 1024 * 1024, 100 * 1024 * 1024 * 1024),
+            service_token=os.getenv("TRANSLATION_SERVICE_TOKEN", "").strip(),
             max_upload_connections=integer("TRANSLATION_MAX_UPLOAD_CONNECTIONS", 8, 1, 64),
             max_upload_waiters=integer("TRANSLATION_MAX_UPLOAD_WAITERS", 16, 0, 128),
             upload_wait_seconds=number("TRANSLATION_UPLOAD_WAIT_SECONDS", 5.0, 0.0, 60.0),
@@ -167,6 +169,7 @@ class JobRecord:
     stats: dict[str, Any] | None = None
     error: str | None = None
     future: Future[Any] | None = None
+    waiters: int = 0
 
 
 class TranslationJobManager:
@@ -187,10 +190,16 @@ class TranslationJobManager:
         self.pipeline = pipeline or TranslationPipeline(max_pixels=config.max_pixels)
         self.executor = ThreadPoolExecutor(max_workers=config.workers, thread_name_prefix="translation")
         self._lock = threading.RLock()
+        self._prune_lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
         self._inflight: dict[str, JobRecord] = {}
+        self._cache_writes = 0
         self._closed = False
         self._warmup_error: str | None = None
+        try:
+            self.prune_disk_cache()
+        except Exception:
+            LOG.warning("initial translation cache prune failed", exc_info=True)
 
     @property
     def pipeline_version(self) -> str:
@@ -343,6 +352,11 @@ class TranslationJobManager:
             output_tmp = None
             os.replace(manifest_tmp, manifest_path)
             manifest_tmp = None
+            with self._lock:
+                self._cache_writes += 1
+                writes = self._cache_writes
+            if writes == 1 or writes % 16 == 0 or len(output) >= max(1, self.config.max_cache_bytes // 8):
+                self.prune_disk_cache()
         finally:
             for temporary in (output_tmp, manifest_tmp):
                 if temporary:
@@ -350,6 +364,114 @@ class TranslationJobManager:
                         os.unlink(temporary)
                     except OSError:
                         pass
+
+    def prune_disk_cache(self, now: float | None = None) -> int:
+        current_time = time.time() if now is None else float(now)
+        max_age = self.config.result_max_age_seconds
+        max_bytes = self.config.max_cache_bytes
+        evicted = 0
+        with self._prune_lock:
+            with self._lock:
+                protected = set(self._inflight)
+            results_meta: dict[str, tuple[Path, int, float]] = {}
+            manifests_meta: dict[str, tuple[Path, int, float]] = {}
+            for directory, suffix, bucket in (
+                (self.results_dir, ".webp", results_meta),
+                (self.manifests_dir, ".json", manifests_meta),
+            ):
+                try:
+                    iterator = list(directory.iterdir())
+                except OSError:
+                    continue
+                for entry in iterator:
+                    name = entry.name
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if name.endswith(".tmp"):
+                        if current_time - st.st_mtime > 600:
+                            try:
+                                entry.unlink()
+                            except OSError:
+                                pass
+                        continue
+                    if name.endswith(suffix):
+                        key = name[: -len(suffix)]
+                        if KEY_RE.fullmatch(key):
+                            bucket[key] = (entry, st.st_size, st.st_mtime)
+            all_keys = set(results_meta) | set(manifests_meta)
+            live_entries: list[tuple[float, str, Path, Path, int]] = []
+            total_bytes = 0
+            for key in all_keys:
+                res_item = results_meta.get(key)
+                man_item = manifests_meta.get(key)
+                if res_item is None or man_item is None:
+                    orphan = res_item or man_item
+                    if orphan is not None and key not in protected and current_time - orphan[2] > 60:
+                        try:
+                            orphan[0].unlink()
+                            evicted += 1
+                        except OSError:
+                            pass
+                    continue
+                mtime = max(res_item[2], man_item[2])
+                pair_bytes = res_item[1] + man_item[1]
+                if key not in protected and max_age > 0 and current_time - mtime > max_age:
+                    for path in (man_item[0], res_item[0]):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                    evicted += 1
+                    continue
+                total_bytes += pair_bytes
+                live_entries.append((mtime, key, res_item[0], man_item[0], pair_bytes))
+            if max_bytes > 0 and total_bytes > max_bytes:
+                live_entries.sort(key=lambda item: item[0])
+                for _mtime, key, res_path, man_path, pair_bytes in live_entries:
+                    if total_bytes <= max_bytes:
+                        break
+                    if key in protected:
+                        continue
+                    for path in (man_path, res_path):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                    total_bytes = max(0, total_bytes - pair_bytes)
+                    evicted += 1
+        return evicted
+
+    def register_waiter(self, job_id: str) -> Future[Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.future is None:
+                return None
+            job.waiters += 1
+            return job.future
+
+    def unregister_waiter(self, job_id: str, *, cancelled: bool = False) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False
+            job.waiters = max(0, job.waiters - 1)
+            if (
+                cancelled
+                and job.waiters == 0
+                and job.status == "queued"
+                and job.future is not None
+                and job.future.cancel()
+            ):
+                job.status = "error"
+                job.error = "cancelled"
+                job.updated_at = time.time()
+                job.source = b""
+                self._inflight.pop(job.cache_key, None)
+                self._jobs.pop(job_id, None)
+                return True
+            return False
 
     def snapshot(self, job: JobRecord) -> dict[str, Any]:
         with self._lock:
@@ -624,16 +746,39 @@ def create_app(
         source = b""
         job_id = submission.get("jobId")
         if job_id and submission.get("status") in {"queued", "processing"} and wait_ms:
-            deadline = time.monotonic() + wait_ms / 1000
-            while time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            fut = service_manager.register_waiter(job_id)
+            if fut is not None:
+                cancelled = False
+                try:
+                    await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(fut)), timeout=wait_ms / 1000)
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                except Exception:
+                    pass
+                finally:
+                    service_manager.unregister_waiter(job_id, cancelled=cancelled)
                 current = service_manager.get(job_id)
-                if current is None:
-                    break
-                submission = current
-                if current.get("status") in {"ready", "error"}:
-                    break
-        status_code = 200 if submission.get("status") == "ready" else 202
+                if current is not None:
+                    submission = current
+            else:
+                deadline = time.monotonic() + wait_ms / 1000
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    current = service_manager.get(job_id)
+                    if current is None:
+                        break
+                    submission = current
+                    if current.get("status") in {"ready", "error"}:
+                        break
+        if submission.get("status") == "ready":
+            status_code = 200
+        elif submission.get("status") == "error":
+            status_code = 502
+        else:
+            status_code = 202
         headers = {"Retry-After": "1"} if status_code == 202 else {}
         return JSONResponse(status_code=status_code, content=submission, headers=headers)
 

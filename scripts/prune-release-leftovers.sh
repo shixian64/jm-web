@@ -5,7 +5,8 @@ set -euo pipefail
 # 候选容器与候选镜像，以及（显式开启时）Docker 构建缓存。
 #
 # 默认只打印计划（dry-run），必须显式 --apply 才会删除。无论参数如何，
-# 都不会触碰 data/、shared/、current 指向的 Release 或运行中容器引用的 Release。
+# 都不会触碰 data/、shared/.env、shared/docker-compose.prod.yml、current 指向的
+# Release 或容器挂载/引用的 Release；未显式传入 --prune-shared 时完全不触碰 shared/。
 #
 # 脚本不在发布制品内；生产执行时从开发工作区经 SSH 传入：
 #   ssh <host> 'bash -s -- --root /home/shixian/project/jm-web' < scripts/prune-release-leftovers.sh
@@ -16,6 +17,7 @@ usage() {
 用法: prune-release-leftovers.sh --root <生产根目录> [选项]
   --keep N                     除 current 外保留最新的 N 个 Release（默认 5）
   --candidate-max-age-hours N  候选容器/镜像/数据目录超过 N 小时才视为残留（默认 24）
+  --prune-shared               清理 shared/ 下的历史 predeploy 备份、旧日志与锁残留（保留 .env 与当前编排）
   --prune-build-cache          同时清理 7 天前的 Docker 构建缓存（影响同机其他项目的构建缓存）
   --no-docker                  只处理文件系统（测试或无 Docker 权限时使用）
   --apply                      实际执行删除；缺省只打印计划
@@ -26,6 +28,7 @@ root=""
 keep=5
 apply=0
 use_docker=1
+prune_shared=0
 prune_build_cache=0
 candidate_max_age_hours=24
 
@@ -34,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --root) root="${2:-}"; shift 2 ;;
     --keep) keep="${2:-}"; shift 2 ;;
     --candidate-max-age-hours) candidate_max_age_hours="${2:-}"; shift 2 ;;
+    --prune-shared) prune_shared=1; shift ;;
     --prune-build-cache) prune_build_cache=1; shift ;;
     --no-docker) use_docker=0; shift ;;
     --apply) apply=1; shift ;;
@@ -85,6 +89,7 @@ mode="DRY-RUN"
 (( apply )) && mode="APPLY"
 removed=0
 planned=0
+failed=0
 
 act() {
   # act <描述> <命令...>
@@ -97,6 +102,7 @@ act() {
       removed=$((removed + 1))
     else
       echo "FAILED  $description" >&2
+      failed=$((failed + 1))
     fi
   else
     echo "PLAN    $description"
@@ -120,19 +126,44 @@ for (( i=${#release_ids[@]}-1; i>=0 && ${#newest[@]}<keep; i-- )); do
 done
 
 declare -A container_names=()
+mark_protected_path() {
+  local ref_path="$1" owner="$2" rel="" id=""
+  [[ -z "$ref_path" ]] && return 0
+  for base_prefix in "$releases_dir/" "$root/releases/"; do
+    if [[ "$ref_path" == "$base_prefix"* ]]; then
+      rel="${ref_path#"$base_prefix"}"
+      id="${rel%%/*}"
+      if [[ "$id" =~ $release_id_re && -d "$releases_dir/$id" ]]; then
+        [[ -z "${protected[$id]:-}" ]] && echo "KEEP    release $id（被容器 $owner 引用）"
+        protected["$id"]=1
+      fi
+    fi
+  done
+}
 if (( use_docker )); then
   if ! command -v docker >/dev/null 2>&1; then
     echo "找不到 docker；如只需清理文件系统请使用 --no-docker" >&2
     exit 69
   fi
-  while IFS=$'\t' read -r name workdir; do
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    IFS=$'\t' read -r raw_name workdir label_rel label_base rest <<< "$line"
+    name="${raw_name#/}"
     [[ -n "$name" ]] && container_names["$name"]=1
-    if [[ "$workdir" == "$releases_dir"/* || "$workdir" == "$root/releases"/* ]]; then
-      id="$(basename -- "$workdir")"
-      [[ -z "${protected[$id]:-}" ]] && echo "KEEP    release $id（被容器 $name 引用）"
-      protected["$id"]=1
+    mark_protected_path "$workdir" "$name"
+    for label_id in "$label_rel" "$label_base"; do
+      if [[ "$label_id" =~ $release_id_re && -d "$releases_dir/$label_id" ]]; then
+        [[ -z "${protected[$label_id]:-}" ]] && echo "KEEP    release $label_id（被容器 $name 标签引用）"
+        protected["$label_id"]=1
+      fi
+    done
+    if [[ -n "${rest:-}" ]]; then
+      IFS=$'\t' read -r -a mount_sources <<< "$rest"
+      for src in "${mount_sources[@]}"; do
+        mark_protected_path "$src" "$name"
+      done
     fi
-  done < <(docker ps -a --format '{{.Names}}{{"\t"}}{{.Label "com.docker.compose.project.working_dir"}}')
+  done < <(docker ps -aq | xargs -r docker inspect --format '{{.Name}}{{"\t"}}{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{"\t"}}{{index .Config.Labels "com.jmw.release.id"}}{{"\t"}}{{index .Config.Labels "com.jmw.release.base-image-release"}}{{range .Mounts}}{{"\t"}}{{.Source}}{{end}}')
 fi
 
 oldest_kept=""
@@ -166,9 +197,72 @@ if [[ -d "$root/incoming" && ! -L "$root/incoming" ]]; then
   done < <(find "$incoming_dir" -mindepth 1 -maxdepth 1 ! -type l -printf '%f\n' | sort)
 fi
 
+# ---------- shared/（仅显式传入 --prune-shared 时清理历史备份、日志与残留锁） ----------
+if (( prune_shared )) && [[ -d "$root/shared" && ! -L "$root/shared" ]]; then
+  shared_dir="$(cd -- "$root/shared" && pwd -P)"
+  if [[ -d "$shared_dir/backups" && ! -L "$shared_dir/backups" ]]; then
+    backups_dir="$(cd -- "$shared_dir/backups" && pwd -P)"
+    while IFS= read -r bname; do
+      [[ -z "$bname" ]] && continue
+      bid="${bname#predeploy-}"
+      bstamp=""
+      if [[ "$bid" =~ $stamp_re ]]; then bstamp="${BASH_REMATCH[1]}"; fi
+      if [[ -n "${protected[$bid]:-}" ]] || [[ -n "$bstamp" && ! "$bstamp" < "$oldest_kept_stamp" ]]; then
+        if (( apply )); then chmod 0700 "$backups_dir/$bname" 2>/dev/null || true; fi
+        continue
+      fi
+      act "shared/backups/$bname" rm -rf -- "$backups_dir/$bname"
+    done < <(find "$backups_dir" -mindepth 1 -maxdepth 1 -type d -name 'predeploy-*' -printf '%f\n' | sort)
+  fi
+
+  while IFS= read -r cname; do
+    [[ -z "$cname" ]] && continue
+    cid="${cname#docker-compose.prod.}"
+    cid="${cid%.yml}"
+    cstamp=""
+    if [[ "$cid" =~ $stamp_re ]]; then cstamp="${BASH_REMATCH[1]}"; fi
+    if [[ -n "${protected[$cid]:-}" ]] || [[ -n "$cstamp" && ! "$cstamp" < "$oldest_kept_stamp" ]]; then
+      continue
+    fi
+    act "shared/$cname" rm -f -- "$shared_dir/$cname"
+  done < <(find "$shared_dir" -mindepth 1 -maxdepth 1 -type f -name 'docker-compose.prod.*.yml' -printf '%f\n' | sort)
+
+  while IFS= read -r sname; do
+    case "$sname" in
+      .env|docker-compose.prod.yml|deployment-state.txt|backups|docker-compose.prod.*.yml)
+        continue
+        ;;
+      .deploy-release.lock)
+        lock_mtime="$(stat -c %Y -- "$shared_dir/$sname" 2>/dev/null || echo "$now_epoch")"
+        if (( now_epoch - lock_mtime >= max_age_seconds )); then
+          if command -v fuser >/dev/null 2>&1 && fuser "$shared_dir/$sname" >/dev/null 2>&1; then
+            echo "KEEP    shared/$sname（仍有进程持有锁）"
+          else
+            act "shared/$sname" rm -rf -- "$shared_dir/$sname"
+          fi
+        fi
+        ;;
+      build-*.log|deploy-*.sh|predeploy-*.txt|deployment-state.txt.bak.*|.env.bak.*)
+        if [[ "$sname" =~ $stamp_re ]]; then
+          stamp="${BASH_REMATCH[1]}"
+          if [[ "$stamp" < "$oldest_kept_stamp" ]]; then
+            act "shared/$sname" rm -f -- "$shared_dir/$sname"
+          fi
+        else
+          smtime="$(stat -c %Y -- "$shared_dir/$sname" 2>/dev/null || echo "$now_epoch")"
+          if (( now_epoch - smtime >= max_age_seconds )); then
+            act "shared/$sname" rm -f -- "$shared_dir/$sname"
+          fi
+        fi
+        ;;
+    esac
+  done < <(find "$shared_dir" -mindepth 1 -maxdepth 1 ! -type l -printf '%f\n' | sort)
+fi
+
 # ---------- 候选容器 ----------
 if (( use_docker )); then
-  while IFS=$'\t' read -r name state created; do
+  while IFS=$'\t' read -r raw_name state created; do
+    name="${raw_name#/}"
     [[ -z "$name" ]] && continue
     created_epoch="$(date -d "$created" +%s 2>/dev/null || echo "$now_epoch")"
     age=$(( now_epoch - created_epoch ))
@@ -178,9 +272,8 @@ if (( use_docker )); then
     else
       echo "KEEP    container $name（运行中且未超过 ${candidate_max_age_hours}h，可能是进行中的发布）"
     fi
-  done < <(docker ps -a --filter 'name=^jm-web-candidate-' \
-    --format '{{.Names}}{{"\t"}}{{.State}}{{"\t"}}{{.CreatedAt}}' \
-    | sed -E 's/ [A-Z]{3,5}$//')
+  done < <(docker ps -aq --filter 'name=^jm-web-candidate-' \
+    | xargs -r docker inspect --format '{{.Name}}{{"\t"}}{{.State.Status}}{{"\t"}}{{.Created}}')
 fi
 
 # ---------- 候选数据目录（仅候选容器使用的合成数据） ----------
@@ -205,12 +298,13 @@ if (( use_docker )); then
   while IFS= read -r image_id; do
     [[ -n "$image_id" ]] && used_images["$image_id"]=1
   done < <(docker ps -aq | xargs -r docker inspect -f '{{.Image}}')
-  while IFS=$'\t' read -r ref image_id created; do
+  while IFS=$'\t' read -r ref image_id; do
     [[ -z "$ref" || "$ref" == *"<none>"* ]] && continue
     if [[ -n "${used_images[$image_id]:-}" ]]; then
       echo "KEEP    image $ref（被容器使用）"
       continue
     fi
+    created="$(docker image inspect --format '{{.Created}}' "$image_id" 2>/dev/null || true)"
     created_epoch="$(date -d "$created" +%s 2>/dev/null || echo "$now_epoch")"
     if (( now_epoch - created_epoch < max_age_seconds )); then
       echo "KEEP    image $ref（未超过 ${candidate_max_age_hours}h）"
@@ -218,9 +312,8 @@ if (( use_docker )); then
     fi
     # 按标签删除且不加 -f：镜像仍被引用时 Docker 会拒绝。
     act "image $ref" docker rmi "$ref"
-  done < <(docker images --no-trunc --format '{{.Repository}}:{{.Tag}}{{"\t"}}{{.ID}}{{"\t"}}{{.CreatedAt}}' \
-    | grep -E '^jm-web[^:]*(candidate[^:]*:|:candidate-)' \
-    | sed -E 's/ [A-Z]{3,5}$//')
+  done < <(docker images --no-trunc --format '{{.Repository}}:{{.Tag}}{{"\t"}}{{.ID}}' \
+    | grep -E '^jm-web[^:]*(candidate[^:]*:|:candidate-)' || true)
 
   if (( prune_build_cache )); then
     act "docker build cache older than 7d" docker builder prune --force --filter until=168h
@@ -228,7 +321,9 @@ if (( use_docker )); then
 fi
 
 if (( apply )); then
-  echo "== 完成：已删除 $removed / 计划 $planned 项"
+  echo "== 完成：已删除 $removed / 计划 $planned 项（失败 $failed 项）"
+  (( failed > 0 )) && exit 1
 else
   echo "== 计划 $planned 项；确认无误后加 --apply 执行"
 fi
+exit 0

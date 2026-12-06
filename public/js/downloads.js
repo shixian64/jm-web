@@ -101,6 +101,11 @@ async function fetchBlob(url, signal, attempts = 3) {
       if (!response.ok) {
         const error = new Error(`图片请求失败（${response.status}）`);
         error.status = response.status;
+        const retryHeader = response.headers && typeof response.headers.get === 'function'
+          ? Number(response.headers.get('retry-after')) : NaN;
+        if (Number.isFinite(retryHeader) && retryHeader > 0) {
+          error.retryAfterMs = Math.min(10_000, Math.round(retryHeader * 1000));
+        }
         throw error;
       }
       const blob = await response.blob();
@@ -112,7 +117,10 @@ async function fetchBlob(url, signal, attempts = 3) {
       lastError = error;
       // 4xx（除 408/429）重试没有意义；5xx/网络错误则短暂退避。
       if (error.status && error.status < 500 && error.status !== 408 && error.status !== 429) break;
-      if (attempt < attempts) await sleep(300 * (2 ** (attempt - 1)), signal);
+      if (attempt < attempts) {
+        const delayMs = error.retryAfterMs || 300 * (2 ** (attempt - 1));
+        await sleep(delayMs, signal);
+      }
     }
   }
   throw lastError || new Error('图片下载失败');
@@ -878,6 +886,9 @@ export class DownloadManager extends EventTarget {
         try { coverBlob = await fetchBlob(imgSrc({ ...album, id: task.aid }), signal, 1); } catch (_) {}
       }
       const oldAlbum = await getOfflineAlbum(task.aid);
+      const previousSelected = Array.isArray(oldAlbum?.selectedChapterIds)
+        ? oldAlbum.selectedChapterIds.map(String) : [];
+      const mergedSelectedIds = [...new Set([...previousSelected, ...chapters.map((chapter) => chapter.id)])];
       await putOfflineAlbum({
         ...(oldAlbum || {}),
         aid: task.aid,
@@ -887,7 +898,7 @@ export class DownloadManager extends EventTarget {
         cover: album.image || (oldAlbum && oldAlbum.cover) || '',
         coverBlob: coverBlob || (oldAlbum && oldAlbum.coverBlob),
         chapters: allChapters.map((chapter) => ({ photoId: chapter.id, name: chapter.name, sort: chapter.sort })),
-        selectedChapterIds: chapters.map((chapter) => chapter.id),
+        selectedChapterIds: mergedSelectedIds,
         complete: false,
       });
 
@@ -1064,9 +1075,11 @@ export class DownloadManager extends EventTarget {
       }
 
       const storedChapters = await listOfflineChapters(task.aid);
-      const selected = new Set(chapters.map((chapter) => chapter.id));
-      const selectedStored = storedChapters.filter((chapter) => selected.has(chapter.photoId));
-      const albumComplete = chapters.length === allChapters.length && selectedStored.length === allChapters.length && selectedStored.every((chapter) => chapter.complete);
+      const completedIds = new Set(
+        storedChapters.filter((chapter) => chapter.complete === true).map((chapter) => String(chapter.photoId)),
+      );
+      const albumComplete = allChapters.length > 0
+        && allChapters.every((chapter) => completedIds.has(String(chapter.id)));
       const totalBytes = storedChapters.reduce((sum, chapter) => sum + Number(chapter.totalBytes || 0), 0);
       const totalImages = storedChapters.reduce((sum, chapter) => sum + Number(chapter.imageCount || 0), 0);
       await putOfflineAlbum({
@@ -1075,7 +1088,7 @@ export class DownloadManager extends EventTarget {
         complete: albumComplete,
         totalBytes,
         totalImages,
-        downloadedChapters: storedChapters.filter((chapter) => chapter.complete).map((chapter) => chapter.photoId),
+        downloadedChapters: [...completedIds],
       });
 
       if (task.progress.failed) {
