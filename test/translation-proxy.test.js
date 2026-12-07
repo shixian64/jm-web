@@ -579,6 +579,33 @@ async function main() {
       assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
     }
 
+    // skipUnchanged=1 且 edits===0 时直接回 204，不拉取结果 WebP；edits>0 仍正常回传 200 WebP。
+    {
+      const proxy = makeProxy(port);
+      const beforeGets = service.capture.gets.length;
+      service.capture.onPost = (_record, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ready',
+          cacheHit: true,
+          imageUrl: '/v1/results/' + 'b'.repeat(64) + '.webp',
+          stats: { edits: 0 },
+        }));
+      };
+      const unchangedRes = mockRes();
+      await proxy.handle({
+        req: mockReq(WEBP, { 'content-type': 'image/webp' }),
+        res: unchangedRes,
+        u: new URL('http://local/api/translation/page?skipUnchanged=1'),
+        clientKey: 'client-unchanged',
+      });
+      assert.strictEqual(unchangedRes.status, 204);
+      assert.strictEqual(unchangedRes.headers['X-Translation-Status'], 'unchanged');
+      assert.strictEqual(unchangedRes.headers['X-Translation-Edits'], '0');
+      assert.strictEqual(unchangedRes.body.length, 0);
+      assert.strictEqual(service.capture.gets.length, beforeGets);
+    }
+
     console.log('translation proxy admission/deadline/safety all pass');
   } finally {
     await service.close();

@@ -47,13 +47,27 @@ def test_safe_glyph_is_redrawn():
 
 
 def test_coloured_panel_is_left_untouched_except_for_encoding():
-    source = png_with_text((245, 210, 220))
+    # Strongly saturated artwork panels are left untouched
+    source = png_with_text((240, 150, 170))
     detection = Detection(((30.0, 20.0), (120.0, 20.0), (120.0, 52.0), (30.0, 52.0)), "什麼", 0.99)
     pipeline = StubOCRPipeline(detection)
     _, stats = pipeline.process(source)
     assert stats.candidate_chars == 1
     assert stats.edits == 0
     assert stats.skipped_chars == 1
+
+    # Soft pastel webtoon speech balloons with coloured (maroon) ink ARE translated cleanly
+    pastel = Image.new("RGB", (180, 80), (255, 236, 238))
+    pdraw = ImageDraw.Draw(pastel)
+    font = ImageFont.truetype(str(TranslationPipeline().font_path), 30)
+    pdraw.text((34, 20), "這裡關乎", font=font, fill=(96, 42, 45))
+    pbuf = io.BytesIO()
+    pastel.save(pbuf, format="PNG")
+    pdet = Detection(((30.0, 18.0), (156.0, 18.0), (156.0, 56.0), (30.0, 56.0)), "這裡關乎", 0.92)
+    _, pstats = StubOCRPipeline(pdet).process(pbuf.getvalue())
+    assert pstats.candidate_chars == 3
+    assert pstats.edits == 3
+    assert pstats.skipped_chars == 0
 
 
 def test_unchanged_webp_is_returned_byte_for_byte():
@@ -77,6 +91,9 @@ def test_ocr_repairs_preserve_legitimate_words():
     assert pipeline._translate("最筱遗是離阐了") == "最后还是离开了"
     assert pipeline._translate("追裡真的好嘱") == "这里真的好吗"
     assert pipeline._translate("應該没周題吧") == "应该没问题吧"
+    assert pipeline._translate("你這是在翰嘛") == "你这是在干嘛"
+    assert pipeline._translate("新台警22元") == "新台币22元"
+    assert pipeline._translate("喜歡的翼性") == "喜欢的异性"
     assert pipeline._translate("怎檬做") == "怎样做"
     assert pipeline._translate("怎麼瓣") == "怎么办"
     assert pipeline._translate("怎魔瓣") == "怎么办"

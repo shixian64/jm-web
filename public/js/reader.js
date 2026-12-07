@@ -1489,12 +1489,13 @@ export function mountReader(root, photoId, query, options = {}) {
           || generation !== imageGeneration || sourceVersion !== imageSourceVersion
           || setting.readTranslationEnabled !== true || Date.now() >= deadline) return;
       try {
-        const res = await fetch(`/api/translation/job?jobId=${encodeURIComponent(jobId)}`, {
+        const res = await fetch(`/api/translation/job?jobId=${encodeURIComponent(jobId)}&skipUnchanged=1`, {
           credentials: 'same-origin',
           headers: { 'X-JMW-Data-Source': selectedDataSource() },
           signal: imageSignal,
         });
         if (state.destroyed || imageSignal.aborted || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
+        if (res.status === 204) return;
         if (res.status === 202) {
           const info = await res.json().catch(() => null);
           if (Date.now() < deadline) return step(info?.pollAfterMs || 900);
@@ -1539,8 +1540,9 @@ export function mountReader(root, photoId, query, options = {}) {
       pageIndex: String(idx),
       targetLang: 'zh-CN',
       pipeline: 'fast',
-      // 翻译不应长时间阻塞首图；窗口内未就绪返回 202 时先展示原图并后台轮询热替换。
-      waitMs: idx === state.cur ? '600' : '1500',
+      skipUnchanged: '1',
+      // 2 线程 ORT 下常规页 200~450ms 内即可内联完成；超时未就绪仍走 202 后台热替换。
+      waitMs: idx === state.cur ? '1200' : '1800',
     });
     let response;
     try {
@@ -1554,6 +1556,7 @@ export function mountReader(root, photoId, query, options = {}) {
         signal: imageSignal,
       });
       assertImageActive(generation, imageSignal);
+      if (response.status === 204) return null;
       if (response.status === 202) {
         const queued = await response.json().catch(() => null);
         if (queued?.jobId) {
