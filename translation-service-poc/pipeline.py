@@ -1421,8 +1421,15 @@ def _redraw_changed_glyphs(
     if not tasks:
         return len(direct_changed), 0, len(direct_changed)
 
-    edited = 0
     skipped = 0
+    pad = 4
+    xa, ya = max(0, bx0 - pad), max(0, by0 - pad)
+    xb, yb = min(w, bx1 + pad), min(h, by1 + pad)
+    ctx = arr[ya:yb, xa:xb].copy()
+    union_dilated = np.zeros(ctx.shape[:2], dtype=np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    draw_ops: list[tuple[tuple[int, int, int, int], str, float]] = []
+
     for sa, sb, repl_ch in tasks:
         if sb - sa < 4:
             skipped += 1
@@ -1449,12 +1456,40 @@ def _redraw_changed_glyphs(
             cbox = (bx0 + sa, min(ty0, gy0) - 1, bx0 + sb, max(ty1, gy1) + 1)
             char_ink_minor = max(minor_px * 0.92, float(gy1 - gy0))
 
-        if not _inpaint_erase_region(
-            image, arr, (bx0, by0, bx1, by1), sub_mask, major_clamp=(sa, sb), orientation=orientation
-        ):
+        full_sub = np.zeros(ctx.shape[:2], dtype=np.uint8)
+        full_sub[by0 - ya : by1 - ya, bx0 - xa : bx1 - xa] = sub_mask
+        dilated = cv2.dilate(full_sub, kernel, iterations=2)
+        if orientation == "vertical":
+            lo = max(0, (by0 - ya) + sa - 1)
+            hi = min(dilated.shape[0], (by0 - ya) + sb + 1)
+            dilated[:lo, :] = 0
+            dilated[hi:, :] = 0
+        else:
+            lo = max(0, (bx0 - xa) + sa - 1)
+            hi = min(dilated.shape[1], (bx0 - xa) + sb + 1)
+            dilated[:, :lo] = 0
+            dilated[:, hi:] = 0
+        if cv2.countNonZero(dilated) < 4:
             skipped += 1
             continue
+        union_dilated = np.maximum(union_dilated, dilated)
+        draw_ops.append((cbox, repl_ch, char_ink_minor))
 
+    if not draw_ops:
+        return total_candidates, 0, skipped
+
+    # Phase 1: Inpaint ALL target glyphs in the line once so subsequent glyph pastes
+    # never overwrite previously drawn replacement characters!
+    inpainted = cv2.inpaint(ctx, union_dilated, inpaintRadius=3.0, flags=cv2.INPAINT_TELEA)
+    alpha = cv2.GaussianBlur(union_dilated.astype(np.float32) / 255.0, (3, 3), 0.75)[..., None]
+    blended = np.clip(inpainted.astype(np.float32) * alpha + ctx.astype(np.float32) * (1.0 - alpha), 0, 255).astype(
+        np.uint8
+    )
+    arr[ya:yb, xa:xb] = blended
+    image.paste(Image.fromarray(blended), (xa, ya))
+
+    # Phase 2: Composite all 2x supersampled replacement glyphs onto the clean balloon
+    for cbox, repl_ch, char_ink_minor in draw_ops:
         _draw_supersampled_glyph(
             image,
             cbox,
@@ -1465,11 +1500,8 @@ def _redraw_changed_glyphs(
             ink_color,
             stroke_w,
         )
-        edited += 1
-
-    if edited:
-        arr[by0:by1, bx0:bx1] = np.asarray(image.crop((bx0, by0, bx1, by1)), dtype=np.uint8)
-    return total_candidates, edited, skipped
+    arr[ya:yb, xa:xb] = np.asarray(image.crop((xa, ya, xb, yb)), dtype=np.uint8)
+    return total_candidates, len(draw_ops), skipped
 
 
 def _dedupe_detections(detections: list[Detection]) -> list[Detection]:
