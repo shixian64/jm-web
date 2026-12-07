@@ -30,6 +30,7 @@ const defaultSetting = {
   readMemoryOptEnabled: false,
   readDecodeConcurrency: 2,
   readTranslationEnabled: false,
+  readTranslationCompareBtn: true,
   blockedTagList: [],
   blockedTagTemplateList: [],
   homeExcludedTags: [],

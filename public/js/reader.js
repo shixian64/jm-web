@@ -276,7 +276,8 @@ export function scheduleReaderPrefetch(order, ensureDecoded, onDecoded, isActive
 /** 最终 <img> 已验证可解码后，才把天然尺寸写回缓存。 */
 export function backfillReaderImageDimensions({ image, slot, index, record, state, generation, sourceVersion }) {
   if (!image || !slot || !record || !state || state.destroyed || !slot.isConnected
-      || slot.dataset.idx !== String(index) || slot.dataset.objectUrl !== record.url
+      || slot.dataset.idx !== String(index)
+      || (slot.dataset.objectUrl !== record.url && (!record.origUrl || slot.dataset.objectUrl !== record.origUrl))
       || state.decoded?.get(index) !== record || record.generation !== generation
       || record.sourceVersion !== sourceVersion) return false;
   const width = Number(image.naturalWidth);
@@ -337,10 +338,15 @@ export function mountReader(root, photoId, query, options = {}) {
     destroyed: false,
     // null 表示能力尚未从 /api/config 确认；确认失败时按关闭处理。
     translationAvailable: offline ? false : null,
+    showingOriginal: false,
+    peekingOriginal: false,
   };
 
   const decodeQueue = new Map(); // idx -> 进行中的解码 Promise（并发去重 + 复用）
   const retiredObjectUrls = new Set();
+  const warmedTranslationPages = new Set();
+  let compareHoldTimer = null;
+  let compareHeldTriggered = false;
   let imageController = new AbortController();
   let imageGeneration = 0;
   let imageSourceVersion = 0;
@@ -515,6 +521,53 @@ export function mountReader(root, photoId, query, options = {}) {
     'aria-controls': toolbarId, 'aria-expanded': 'false',
     onclick: () => setToolbar(true, true),
   }, icon('menu', 19));
+  const compareBtnLabel = h('span', { class: 'r-compare-label' }, '原图');
+  const compareBtn = h('button', {
+    class: 'r-compare-btn', type: 'button', hidden: true,
+    'aria-pressed': 'false',
+    title: '点击切换原图/译图，按住可临时透视原图',
+    'aria-label': '切换原图与译图对比',
+  }, icon('eye', 15), compareBtnLabel);
+  const endComparePeek = () => {
+    if (compareHoldTimer) {
+      clearTimeout(compareHoldTimer);
+      compareHoldTimer = null;
+    }
+    if (state.peekingOriginal) {
+      state.peekingOriginal = false;
+      refreshCompareButton();
+      syncMountedCompareUrls();
+    }
+  };
+  compareBtn.addEventListener('pointerdown', (e) => {
+    if (state.destroyed || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    compareHeldTriggered = false;
+    if (compareHoldTimer) clearTimeout(compareHoldTimer);
+    compareHoldTimer = setTimeout(() => {
+      compareHoldTimer = null;
+      if (state.destroyed) return;
+      compareHeldTriggered = true;
+      state.peekingOriginal = true;
+      refreshCompareButton();
+      syncMountedCompareUrls();
+    }, 220);
+  });
+  for (const evName of ['pointerup', 'pointercancel', 'lostpointercapture', 'mouseleave', 'blur']) {
+    compareBtn.addEventListener(evName, endComparePeek);
+  }
+  compareBtn.addEventListener('contextmenu', (e) => e.preventDefault());
+  compareBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.destroyed) return;
+    if (compareHeldTriggered) {
+      compareHeldTriggered = false;
+      return;
+    }
+    state.showingOriginal = !state.showingOriginal;
+    refreshCompareButton();
+    syncMountedCompareUrls();
+    showHint(state.showingOriginal ? '正在显示原图（再次点击恢复译图）' : '已恢复显示译图');
+  });
   const prevBtn = h('button', {
     class: 'r-page-nav r-page-prev', type: 'button', title: '左侧翻页', 'aria-label': '左侧翻页',
     onclick: () => goFromSide('left'),
@@ -539,6 +592,7 @@ export function mountReader(root, photoId, query, options = {}) {
   const container = h('div', { id: 'reader' },
     progress,
     readerTopbar,
+    compareBtn,
     pages,
     prevBtn, nextBtn,
     centerBtn,
@@ -651,6 +705,7 @@ export function mountReader(root, photoId, query, options = {}) {
       readDecodeConcurrency: setting.readDecodeConcurrency,
       translationAvailable: state.translationAvailable === true,
       readTranslationEnabled: setting.readTranslationEnabled === true,
+      readTranslationCompareBtn: setting.readTranslationCompareBtn !== false,
       zoom: state.zoom,
       current: state.cur,
       total: state.images.length,
@@ -675,7 +730,52 @@ export function mountReader(root, photoId, query, options = {}) {
     container.classList.toggle('tap-only', state.mode === 'tap');
     container.dataset.scrollWidth = ['narrow', 'standard', 'wide', 'full'].includes(setting.scrollWidth)
       ? setting.scrollWidth : 'standard';
+    refreshCompareButton();
     settingsUI.refresh();
+  }
+
+  function isViewingOriginal() {
+    return !offline && state.translationAvailable === true && setting.readTranslationEnabled === true
+      && (state.showingOriginal || state.peekingOriginal);
+  }
+
+  function activeUrlForRecord(rec) {
+    if (!rec) return '';
+    return (isViewingOriginal() && rec.origUrl) ? rec.origUrl : rec.url;
+  }
+
+  function matchesRecordUrl(objectUrl, rec) {
+    return Boolean(objectUrl && rec && (objectUrl === rec.url || (rec.origUrl && objectUrl === rec.origUrl)));
+  }
+
+  function refreshCompareButton() {
+    if (state.destroyed) return;
+    const visible = !offline && state.translationAvailable === true
+      && setting.readTranslationEnabled === true && setting.readTranslationCompareBtn !== false;
+    compareBtn.hidden = !visible;
+    const orig = isViewingOriginal();
+    compareBtn.classList.toggle('is-original', orig);
+    compareBtn.setAttribute('aria-pressed', String(orig));
+    compareBtnLabel.textContent = orig ? '看译图' : '原图';
+  }
+
+  function syncMountedCompareUrls() {
+    if (state.destroyed) return;
+    const scrollAnchor = captureScrollAnchor();
+    let changed = false;
+    pages.querySelectorAll('.slot[data-idx]').forEach((slot) => {
+      if (slot.dataset.mounted !== '1') return;
+      const idx = Number(slot.dataset.idx);
+      const rec = state.decoded.get(idx);
+      if (!rec || !rec.origUrl) return;
+      const targetUrl = activeUrlForRecord(rec);
+      const img = slot.querySelector('img');
+      if (!img || !targetUrl || slot.dataset.objectUrl === targetUrl) return;
+      slot.dataset.objectUrl = targetUrl;
+      img.src = targetUrl;
+      changed = true;
+    });
+    if (changed) restoreScrollAnchor(scrollAnchor);
   }
 
   function changeReaderSetting(key, value) {
@@ -690,6 +790,9 @@ export function mountReader(root, photoId, query, options = {}) {
     const previous = setting[key];
     const patch = { [key]: value };
     if (key === 'brightness') patch.brightness = Math.max(.2, Math.min(1, Number(value) || 1));
+    if (key === 'readTranslationEnabled' && Boolean(value) === true && !previous) {
+      patch.readTranslationCompareBtn = true;
+    }
     updateSetting(patch);
     if (key === 'pageFit') {
       container.classList.toggle('fit-width', setting.pageFit === 'width');
@@ -704,6 +807,9 @@ export function mountReader(root, photoId, query, options = {}) {
       refreshImageShunt(value);
     }
     if (key === 'readTranslationEnabled' && Boolean(previous) !== Boolean(value) && !offline && state.translationAvailable && state.images.length) {
+      state.showingOriginal = false;
+      state.peekingOriginal = false;
+      warmedTranslationPages.clear();
       restartImagePipeline({ reuseDecoded: false });
       const generation = imageGeneration;
       const current = state.cur;
@@ -711,6 +817,11 @@ export function mountReader(root, photoId, query, options = {}) {
         if (rec && !state.destroyed && generation === imageGeneration && state.cur === current) mountSlot(current);
       });
       prefetchAround(current);
+    }
+    if (key === 'readTranslationCompareBtn' && value === false && (state.showingOriginal || state.peekingOriginal)) {
+      state.showingOriginal = false;
+      state.peekingOriginal = false;
+      syncMountedCompareUrls();
     }
     applyReaderSettings();
     if (key === 'readerToolbarAutoHide') scheduleToolbarHide();
@@ -910,6 +1021,7 @@ export function mountReader(root, photoId, query, options = {}) {
     pages.inert = on;
     centerBtn.inert = on;
     fabBtn.inert = on;
+    compareBtn.inert = on;
     prevBtn.inert = on;
     nextBtn.inert = on;
     readerTopbar.inert = on || !container.classList.contains('toolbar-on');
@@ -961,12 +1073,18 @@ export function mountReader(root, photoId, query, options = {}) {
     historyTimer = null;
     if (hintTimer) clearTimeout(hintTimer);
     hintTimer = null;
+    if (compareHoldTimer) clearTimeout(compareHoldTimer);
+    compareHoldTimer = null;
     dismissTutorial();
     if (restoreTimer) clearTimeout(restoreTimer);
     restoreTimer = null;
     hint.classList.remove('show');
     decodeQueue.clear();
-    for (const d of state.decoded.values()) URL.revokeObjectURL(d.url);
+    warmedTranslationPages.clear();
+    for (const d of state.decoded.values()) {
+      URL.revokeObjectURL(d.url);
+      if (d.origUrl && d.origUrl !== d.url) URL.revokeObjectURL(d.origUrl);
+    }
     for (const url of retiredObjectUrls) URL.revokeObjectURL(url);
     retiredObjectUrls.clear();
     state.decoded.clear();
@@ -1089,6 +1207,7 @@ export function mountReader(root, photoId, query, options = {}) {
         const available = lateConfig?.translation?.available === true;
         if (state.translationAvailable !== available) {
           state.translationAvailable = available;
+          refreshCompareButton();
           settingsUI.refresh();
         }
       });
@@ -1222,13 +1341,14 @@ export function mountReader(root, photoId, query, options = {}) {
       }
       pages.querySelectorAll('.slot[data-idx]').forEach((slot) => {
         const rec = state.decoded.get(Number(slot.dataset.idx));
-        if (rec?.sourceVersion === imageSourceVersion && slot.dataset.objectUrl === rec.url) {
+        if (rec?.sourceVersion === imageSourceVersion && matchesRecordUrl(slot.dataset.objectUrl, rec)) {
           slot.dataset.generation = String(imageGeneration);
         }
       });
     } else {
       // 分流变更后 URL/解扰参数可能改变，原始响应绝不能跨线路复用。
       imageSourceVersion++;
+      warmedTranslationPages.clear();
       clearRawCache();
     }
   }
@@ -1395,9 +1515,14 @@ export function mountReader(root, photoId, query, options = {}) {
             || setting.readTranslationEnabled !== true) return;
         const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
         if (idx < state.cur - radius || idx > state.cur + radius) return;
+        const prevRec = state.decoded.get(idx);
+        const preservedOrigUrl = prevRec ? (prevRec.origUrl || prevRec.url) : '';
         const url = URL.createObjectURL(webp);
         const rec = readerDecodedRecord({ url, generation, sourceVersion, dims: state.dims.get(idx) });
-        retireDecoded(state.decoded.get(idx));
+        if (preservedOrigUrl) rec.origUrl = preservedOrigUrl;
+        if (prevRec && prevRec.url && prevRec.url !== preservedOrigUrl) {
+          retireSingleUrl(prevRec.url);
+        }
         state.decoded.set(idx, rec);
         if (state.mode === 'scroll' || state.cur === idx) mountSlot(idx);
       } catch (_) {}
@@ -1476,14 +1601,20 @@ export function mountReader(root, photoId, query, options = {}) {
     return p;
   }
 
-  function retireDecoded(rec) {
-    if (!rec?.url) return;
+  function retireSingleUrl(objectUrl) {
+    if (!objectUrl) return;
     let mounted = false;
     pages.querySelectorAll('.slot[data-object-url]').forEach((slot) => {
-      if (slot.dataset.objectUrl === rec.url) mounted = true;
+      if (slot.dataset.objectUrl === objectUrl) mounted = true;
     });
-    if (mounted) retiredObjectUrls.add(rec.url);
-    else URL.revokeObjectURL(rec.url);
+    if (mounted) retiredObjectUrls.add(objectUrl);
+    else URL.revokeObjectURL(objectUrl);
+  }
+
+  function retireDecoded(rec) {
+    if (!rec) return;
+    if (rec.url) retireSingleUrl(rec.url);
+    if (rec.origUrl && rec.origUrl !== rec.url) retireSingleUrl(rec.origUrl);
   }
 
   async function doDecode(idx, generation, sourceVersion, imageSignal) {
@@ -1516,6 +1647,7 @@ export function mountReader(root, photoId, query, options = {}) {
         displayBlob = decoded.blob;
         state.dims.set(idx, { width: decoded.width, height: decoded.height });
       }
+      const baseDisplayBlob = displayBlob;
       const translated = await translatePageBlob(displayBlob, idx, generation, sourceVersion, imageSignal);
       if (translated) displayBlob = translated;
       assertImageActive(generation, imageSignal);
@@ -1531,6 +1663,9 @@ export function mountReader(root, photoId, query, options = {}) {
       const rec = readerDecodedRecord({
         url, generation, sourceVersion, dims: state.dims.get(idx),
       });
+      if (translated && baseDisplayBlob) {
+        rec.origUrl = URL.createObjectURL(baseDisplayBlob);
+      }
       retireDecoded(state.decoded.get(idx));
       state.decoded.set(idx, rec);
       // 原图不为获取尺寸而预先完整解码；由最终挂载的 <img> 在 onload 后回填。
@@ -1645,8 +1780,9 @@ export function mountReader(root, photoId, query, options = {}) {
     if (!slot || state.destroyed) return;
     const rec = state.decoded.get(idx);
     if (!rec || rec.generation !== imageGeneration || rec.sourceVersion !== imageSourceVersion) return;
+    const targetObjectUrl = activeUrlForRecord(rec);
     if (slot.dataset.mounted === '1' && slot.dataset.generation === String(rec.generation)
-        && slot.dataset.objectUrl === rec.url) return;
+        && slot.dataset.objectUrl === targetObjectUrl) return;
     const previousObjectUrl = slot.dataset.objectUrl || '';
     const scrollAnchor = captureScrollAnchor();
     // 保留占位高度直到最终 <img> onload，避免图片请求期间槽位塌陷导致滚动位置跳动。
@@ -1656,11 +1792,11 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     slot.dataset.mounted = '1';
     slot.dataset.generation = String(rec.generation);
-    slot.dataset.objectUrl = rec.url;
+    slot.dataset.objectUrl = targetObjectUrl;
     const knownWidth = Number(rec.width || state.dims.get(idx)?.width);
     const knownHeight = Number(rec.height || state.dims.get(idx)?.height);
     const image = h('img', {
-      src: rec.url, alt: `第${idx + 1}页`, draggable: 'false',
+      src: targetObjectUrl, alt: `第${idx + 1}页`, draggable: 'false',
       ...(Number.isFinite(knownWidth) && knownWidth > 0 && Number.isFinite(knownHeight) && knownHeight > 0
         ? { width: String(knownWidth), height: String(knownHeight) }
         : {}),
@@ -1700,7 +1836,7 @@ export function mountReader(root, photoId, query, options = {}) {
       slot.replaceChildren(h('div', { class: 'page-num' }, `${idx + 1}`), image);
     }
     restoreScrollAnchor(scrollAnchor);
-    if (previousObjectUrl && previousObjectUrl !== rec.url && retiredObjectUrls.delete(previousObjectUrl)) {
+    if (previousObjectUrl && !matchesRecordUrl(previousObjectUrl, rec) && retiredObjectUrls.delete(previousObjectUrl)) {
       URL.revokeObjectURL(previousObjectUrl);
     }
   }
@@ -1754,7 +1890,9 @@ export function mountReader(root, photoId, query, options = {}) {
       && generation === imageGeneration && sourceVersion === imageSourceVersion && state.cur === idx;
     scheduleReaderPrefetch(order, ensureDecoded, (i) => {
       if (state.mode === 'scroll') mountSlot(i);
-    }, isActive, evictLatePrefetchResult);
+    }, isActive, evictLatePrefetchResult).then(() => {
+      if (isActive()) warmTranslationAhead(idx, n, generation, imageController.signal);
+    });
     // decoded/展示缓存严格限制在窗口内；raws 仍是独立的已下载 Blob LRU，
     // 用于回看时避免重复网络请求，不会占用图片解码与 DOM 展示缓存。
     for (const [k, v] of state.decoded) {
@@ -1762,13 +1900,61 @@ export function mountReader(root, photoId, query, options = {}) {
     }
   }
 
+  function warmTranslationAhead(idx, radius, generation, imageSignal) {
+    if (offline || state.translationAvailable !== true || setting.readTranslationEnabled !== true) return;
+    const targets = [idx + radius + 1, idx + radius + 2].filter(
+      (i) => i >= 0 && i < state.images.length && !warmedTranslationPages.has(i),
+    );
+    targets.forEach((targetIdx) => {
+      warmedTranslationPages.add(targetIdx);
+      (async () => {
+        try {
+          const raw = await getRawBlob(targetIdx, generation, imageSignal);
+          let payloadBlob = raw;
+          if (!isRaw(targetIdx)) {
+            const dec = await decodeFromBlob(raw, Number(state.photoId), state.images[targetIdx].page, {
+              memoryOptimized: setting.readMemoryOptEnabled === true,
+              signal: imageSignal,
+            });
+            payloadBlob = dec.blob;
+          }
+          if (state.destroyed || imageSignal.aborted || generation !== imageGeneration) return;
+          const q = new URLSearchParams({
+            aid: String(state.aid || ''),
+            photoId: String(state.photoId || ''),
+            pageIndex: String(targetIdx),
+            targetLang: 'zh-CN',
+            pipeline: 'fast',
+            waitMs: '0',
+          });
+          const r = await fetch(`/api/translation/page?${q.toString()}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': String(payloadBlob.type || 'image/webp').split(';', 1)[0] || 'image/webp',
+              'X-JMW-Data-Source': selectedDataSource(),
+            },
+            body: payloadBlob,
+            signal: imageSignal,
+          });
+          await r.arrayBuffer().catch(() => {});
+        } catch (_) {
+          warmedTranslationPages.delete(targetIdx);
+        }
+      })();
+    });
+  }
+
   function evictDecoded(idx, rec) {
     if (!rec || state.decoded.get(idx) !== rec) return;
     retiredObjectUrls.delete(rec.url);
     URL.revokeObjectURL(rec.url);
+    if (rec.origUrl && rec.origUrl !== rec.url) {
+      retiredObjectUrls.delete(rec.origUrl);
+      URL.revokeObjectURL(rec.origUrl);
+    }
     state.decoded.delete(idx);
     const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
-    if (slot?.dataset.objectUrl === rec.url) {
+    if (matchesRecordUrl(slot?.dataset.objectUrl, rec)) {
       slot.dataset.mounted = '0';
       delete slot.dataset.generation;
       delete slot.dataset.objectUrl;
