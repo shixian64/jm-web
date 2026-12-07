@@ -1,18 +1,26 @@
-"""Fast, span-exact manga page translation pipeline (v3).
+"""Fast, span-exact manga & webtoon page translation pipeline (v4).
 
-Key design principles (zero extra ML models):
-* Bounded 2-thread ONNX Runtime sessions to eliminate container CFS CPU quota
-  thrashing on multi-core hosts (10x+ faster on webtoon slices).
-* Dual-crop horizontal recognition (tight + padded) plus upright vertical
-  glyph reassembly so edge glyphs and vertical columns are not clipped or
-  laid sideways.
-* Span-exact changed-glyph-only inpainting & 2x-supersampled redraw: NEVER
-  wipes unchanged characters, numbers, punctuation, or unrecognized glyphs,
-  making OCR-typo corruption or character deletion impossible by construction.
-* Uniform colour-cluster speech balloon detection + RGB Euclidean ink-contrast
-  masking, supporting white, ivory, pastel manhwa (pink/peach/blue/grey), and
-  dark narration balloons while preserving exact ink RGB (e.g. maroon/brown)
-  and rejecting giant hand-drawn SFX or textured artwork.
+Fuses pure-CPU computer-vision and typesetting operators inspired by
+``prism-t``, ``BallonsTranslator``, ``manga-image-translator``, and
+``Saber-Translator`` — requiring zero extra ML/LLM models:
+
+* Bounded 2-thread ONNX Runtime sessions with ``allow_spinning="0"`` plus
+  resolution-adaptive detection & aspect-preserving long-strip slicing so high-res
+  vertical manga columns are neither under-resolved nor thrashed under CFS quotas.
+* Multi-column vertical box splitting, inter-column valley de-overlapping, and
+  morphological ``Vertical Fence`` + connected-component core-ownership isolation
+  to eliminate neighbor-column bleed and edge-sliver OCR hallucinations.
+* 2D Haar wavelet MAD noise self-calibration, RGB per-channel Otsu + distance-
+  transform hysteresis ink extraction, wide caption-band recovery, and contrast-
+  polarity auto-detection (supporting white, ivory, pastel, dark, and smooth
+  mid-tone narration bands with dark, coloured, or inverted white lettering).
+* Variance-gated clean-plate restoration: two-level coarse-to-fine Laplace
+  Dirichlet harmonic solver (``Delta u = 0``) excluding preserved neighbor ink
+  from boundary conditions, residue self-audit, and strict mask-only writeback
+  (``L_inf == 0`` outside edited glyphs).
+* Exact L2 Euclidean Distance Transform (EDT) physical stroke-width font-weight
+  calibration, outer halo/outline preservation, ``CJK_H2V`` vertical punctuation,
+  and 2x Lanczos supersampled tight-bbox glyph compositing.
 """
 
 from __future__ import annotations
@@ -59,7 +67,41 @@ else:
 
 
 LOG = logging.getLogger("translation-service.pipeline")
-PIPELINE_VERSION = "fast-t2s-span-v3"
+PIPELINE_VERSION = "fast-t2s-fusion-v4"
+_GAUSSIAN_MAD_SCALE = 0.6744897501960817
+
+# Vertical CJK compatibility glyph mapping (adapted from manga-image-translator & prism-t)
+CJK_H2V: dict[str, str] = {
+    "‥": "︰",
+    "—": "︱",
+    "–": "︲",
+    "ー": "丨",
+    "(": "︵",
+    ")": "︶",
+    "（": "︵",
+    "）": "︶",
+    "{": "︷",
+    "}": "︸",
+    "〔": "︹",
+    "〕": "︺",
+    "【": "︻",
+    "】": "︼",
+    "《": "︽",
+    "》": "︾",
+    "〈": "︿",
+    "〉": "﹀",
+    "「": "﹁",
+    "」": "﹂",
+    "『": "﹃",
+    "』": "﹄",
+    "[": "﹇",
+    "]": "﹈",
+    "…": "⋮",
+    "⋯": "︙",
+    "~": "︴",
+    "〜": "︴",
+    "～": "︴",
+}
 
 # Empirically verified visual confusions when ch_PP-OCRv3 reads Traditional
 # Chinese manga/webtoon dialogue.  All entries are context-bound compounds so
@@ -182,6 +224,9 @@ OCR_REPAIRS = {
     "了瞩": "了嗎",
     "行嘱": "行嗎",
     "行瞩": "行嗎",
+    "時間嘱": "時間嗎",
+    "時間瞩": "時間嗎",
+    "間嘱": "間嗎",
     "睡醒嘿": "睡醒嗎",
     "嗎隅": "嗎",
     "瘾該": "應該",
@@ -226,6 +271,9 @@ OCR_REPAIRS = {
     "逼來": "過來",
     "逼来": "過來",
     "逼去": "過去",
+    "迥來": "過來",
+    "迥来": "過來",
+    "迥去": "過去",
     "難逼": "難過",
     "不逼": "不過",
     "没間题": "沒問題",
@@ -252,6 +300,7 @@ OCR_REPAIRS = {
     "出柬": "出來",
     "進柬": "進來",
     "起柬": "起來",
+    "起乘": "起來",
     "回柬": "回來",
     "原柬": "原來",
     "柬了": "來了",
@@ -273,6 +322,11 @@ OCR_REPAIRS = {
     "雞以": "難以",
     "好雞": "好難",
     "太雞": "太難",
+    "困雞": "困難",
+    "困魅": "困難",
+    "實的起": "買的起",
+    "實得起": "買得起",
+    "實不起": "買不起",
     "燮成": "變成",
     "燮化": "變化",
     "燮得": "變得",
@@ -286,7 +340,7 @@ OCR_REPAIRS = {
     "聪見": "聽見",
     "聪說": "聽說",
     "好聪": "好聽",
-    # Real webtoon Traditional homoglyph confusions verified on live corpus
+    # Real webtoon & vertical manga Traditional homoglyph confusions verified on live corpus
     "翰嘛": "幹嘛",
     "斡嘛": "幹嘛",
     "在翰": "在幹",
@@ -306,9 +360,22 @@ OCR_REPAIRS = {
     "计割": "計劃",
     "計书": "計劃",
     "计书": "計劃",
+    "计畫": "計劃",
     "企割": "企劃",
     "規割": "規劃",
     "失敢": "失敗",
+    "依蕾": "依舊",
+    "依售": "依舊",
+    "告絲": "告終",
+    "告煞": "告終",
+    "告悠": "告終",
+    "活勤": "活動",
+    "喆束": "結束",
+    "牯束": "結束",
+    "結東": "結束",
+    "上遇": "上週",
+    "下遇": "下週",
+    "這遇": "這週",
     "羲努": "義務",
     "羲務": "義務",
     "正羲": "正義",
@@ -387,7 +454,12 @@ OOV_PREV_BIGRAMS: dict[str, tuple[str, ...]] = {
     "壞": ("處",),
     "坏": ("處",),
     "失": ("敗",),
+    "依": ("舊",),
     "新": ("聞",),
+    "做": ("愛",),
+    "戀": ("愛",),
+    "恋": ("愛",),
+    "可": ("愛",),
 }
 
 OOV_NEXT_BIGRAMS: dict[str, tuple[str, ...]] = {
@@ -410,6 +482,8 @@ OOV_NEXT_BIGRAMS: dict[str, tuple[str, ...]] = {
     "務": ("義",),
     "务": ("義",),
     "策": ("對",),
+    "告": ("敗",),
+    "終": ("告",),
 }
 
 # Multi-variant Traditional counterparts for Simplified tokens that PP-OCRv3
@@ -427,6 +501,15 @@ S2T_EXTRA_VARIANTS: dict[str, tuple[str, ...]] = {
     "证": ("證",),
     "赞": ("讚", "贊"),
 }
+
+# Simplified codepoints that are ALSO valid distinct characters in Traditional
+# orthography (e.g. 皇后, 公里, 台灣, 表面, 困難); these always require strict
+# pixel-template proof rather than line-level Traditional context.
+_TRAD_VALID_SIMP_GLYPHS = frozenset("后里干发只台面复系几才么云艺广厂叶合向回困卷克别卜占卤")
+
+# ASCII separator artefacts hallucinated by horizontal PP-OCRv3 when reading
+# reassembled vertical CJK tiles with tiny edge/serif remnants.
+_VERTICAL_HALLUCINATED_SEPARATORS = frozenset({"|", "{", "}", "[", "]"})
 
 
 @functools.lru_cache(maxsize=1)
@@ -531,9 +614,9 @@ def _load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(font_path, size=size)
 
 
-@functools.lru_cache(maxsize=128)
-def _glyph_template_24(font_path: str, ch: str) -> np.ndarray:
-    """Render a blurred 24x24 normalized glyph template for OOV verification."""
+@functools.lru_cache(maxsize=256)
+def _glyph_template_24_unit(font_path: str, ch: str) -> np.ndarray:
+    """Render a [0, 1] peak-normalized 24x24 glyph density map for radical comparison."""
     canvas = Image.new("L", (48, 48), 0)
     draw = ImageDraw.Draw(canvas)
     font = _load_font(font_path, 34)
@@ -545,9 +628,17 @@ def _glyph_template_24(font_path: str, ch: str) -> np.ndarray:
         return np.zeros((24, 24), dtype=np.float32)
     crop = arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     resized = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
-    blurred = cv2.GaussianBlur(resized, (3, 3), 0.8)
-    norm = float(np.linalg.norm(blurred))
-    return blurred / norm if norm > 1e-6 else blurred
+    blurred = cv2.GaussianBlur(resized, (3, 3), 0.85)
+    peak = float(blurred.max())
+    return (blurred / peak) if peak > 1e-6 else blurred
+
+
+@functools.lru_cache(maxsize=256)
+def _glyph_template_24(font_path: str, ch: str) -> np.ndarray:
+    """Render a blurred L2-normalized 24x24 glyph template for OOV verification."""
+    unit = _glyph_template_24_unit(font_path, ch)
+    norm = float(np.linalg.norm(unit))
+    return unit / norm if norm > 1e-6 else unit
 
 
 def _mask_similarity_to_char(sub_mask: np.ndarray, font_path: str, ch: str) -> float:
@@ -559,12 +650,40 @@ def _mask_similarity_to_char(sub_mask: np.ndarray, font_path: str, ch: str) -> f
     if ch_h < 6 or ch_w < 6 or max(ch_h, ch_w) > min(ch_h, ch_w) * 2.2:
         return 0.0
     resized = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
-    blurred = cv2.GaussianBlur(resized, (3, 3), 0.8)
+    blurred = cv2.GaussianBlur(resized, (3, 3), 0.85)
     norm = float(np.linalg.norm(blurred))
     if norm <= 1e-6:
         return 0.0
     tmpl = _glyph_template_24(font_path, ch)
     return float(np.sum((blurred / norm) * tmpl))
+
+
+def _radical_trad_margin(sub_mask: np.ndarray, font_path: str, trad_ch: str, simp_ch: str) -> float:
+    """Compare observed glyph pixels against Traditional vs Simplified specifically on
+    their differing radical region (so shared phonetic components like 身+寸 in 謝/谢
+    do not dilute the radical difference)."""
+    ys, xs = np.where(sub_mask > 0)
+    if ys.size < 8:
+        return -1.0
+    crop = sub_mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    ch_h, ch_w = crop.shape[:2]
+    if ch_h < 6 or ch_w < 6 or max(ch_h, ch_w) > min(ch_h, ch_w) * 2.2:
+        return -1.0
+    resized = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+    blurred = cv2.GaussianBlur(resized, (3, 3), 0.85)
+    peak = float(blurred.max())
+    if peak <= 1e-6:
+        return -1.0
+    obs = blurred / peak
+    t_unit = _glyph_template_24_unit(font_path, trad_ch)
+    s_unit = _glyph_template_24_unit(font_path, simp_ch)
+    weights = np.abs(t_unit - s_unit)
+    w_sum = float(weights.sum())
+    if w_sum <= 1.0:
+        return -1.0
+    err_t = float(np.sum(weights * np.square(obs - t_unit))) / w_sum
+    err_s = float(np.sum(weights * np.square(obs - s_unit))) / w_sum
+    return err_s - err_t
 
 
 @dataclass
@@ -597,6 +716,7 @@ class Detection:
     score: float
     char_spans: tuple[tuple[int, int], ...] | None = None
     char_page_xs: tuple[float, ...] | None = None
+    char_page_ys: tuple[float, ...] | None = None
 
 
 def _coerce_polygon(value: Any) -> tuple[tuple[float, float], ...] | None:
@@ -660,7 +780,9 @@ def _coerce_detections(result: Any) -> list[Detection]:
     return out
 
 
-def _poly_bounds(polygon: tuple[tuple[float, float], ...], width: int, height: int, pad: int = 0) -> tuple[int, int, int, int]:
+def _poly_bounds(
+    polygon: tuple[tuple[float, float], ...], width: int, height: int, pad: int = 0
+) -> tuple[int, int, int, int]:
     xs = [p[0] for p in polygon]
     ys = [p[1] for p in polygon]
     x0 = max(0, math.floor(min(xs)) - pad)
@@ -668,6 +790,10 @@ def _poly_bounds(polygon: tuple[tuple[float, float], ...], width: int, height: i
     x1 = min(width, math.ceil(max(xs)) + pad)
     y1 = min(height, math.ceil(max(ys)) + pad)
     return x0, y0, x1, y1
+
+
+def _rect_to_poly(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
 
 
 def _orientation(polygon: tuple[tuple[float, float], ...]) -> str | None:
@@ -687,21 +813,48 @@ def _orientation(polygon: tuple[tuple[float, float], ...]) -> str | None:
     return "horizontal" if angle <= 18 else None
 
 
-def _panel_colour(arr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
-    """Estimate uniform speech-balloon colour from the surrounding halo ring.
+def _estimate_noise_sigma(crop: np.ndarray) -> float:
+    """Estimate local JPEG/scanner noise floor via 2D Haar wavelet HH MAD (prism-t)."""
+    eh = (crop.shape[0] // 2) * 2
+    ew = (crop.shape[1] // 2) * 2
+    if eh < 4 or ew < 4:
+        return 1.5
+    gray = cv2.cvtColor(crop[:eh, :ew], cv2.COLOR_RGB2GRAY).astype(np.int16)
+    hh = np.abs(
+        gray[0:eh:2, 0:ew:2]
+        - gray[0:eh:2, 1:ew:2]
+        - gray[1:eh:2, 0:ew:2]
+        + gray[1:eh:2, 1:ew:2]
+    )
+    med = 0.5 * float(np.median(hh))
+    sigma = med / _GAUSSIAN_MAD_SCALE
+    return float(max(0.8, min(14.0, sigma)))
 
-    Supports white, ivory, pastel manhwa balloons (soft pink/peach/blue/grey),
-    and flat dark narration boxes, while rejecting saturated colour panels and
-    busy/textured artwork.
+
+def _panel_colour(arr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
+    """Estimate uniform speech-balloon or narration-band background RGB.
+
+    Supports:
+    1. White, ivory, and soft pastel manhwa balloons (pink/peach/blue/grey).
+    2. Dark/black narration boxes with light text.
+    3. Tightly framed full-width or boxed caption banners whose outer 10px halo
+       falls on dark panel borders (prism-t ``recover_scanned_caption``).
+    4. Smooth, low-saturation mid-tone narration bands (e.g. slate/sepia sky
+       captions with high-contrast white or black text) while rejecting strongly
+       saturated or busy/screentone artwork panels.
     """
     h, w = arr.shape[:2]
     x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 4 or bh < 4:
+        return None
     ring_pad = 10
     xa, ya = max(0, x0 - ring_pad), max(0, y0 - ring_pad)
     xb, yb = min(w, x1 + ring_pad), min(h, y1 + ring_pad)
     context = arr[ya:yb, xa:xb]
     if context.size == 0 or context.shape[0] < 4 or context.shape[1] < 4:
         return None
+    sigma = _estimate_noise_sigma(context)
     gray = cv2.cvtColor(context, cv2.COLOR_RGB2GRAY)
     ring = np.ones(context.shape[:2], dtype=bool)
     ix0, iy0 = max(0, x0 + 2 - xa), max(0, y0 + 2 - ya)
@@ -714,51 +867,119 @@ def _panel_colour(arr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray
     if zone_pixels.shape[0] < 12:
         return None
 
-    # Light / pastel speech balloon candidate (vast majority of manga/webtoon bubbles)
-    light_mask = zone_gray >= 178
-    if float(light_mask.sum()) / float(zone_gray.size) >= 0.42:
+    tol_light = max(22.0, min(30.0, 3.0 * sigma))
+
+    # 1. Light / pastel speech balloon candidate
+    light_mask = zone_gray >= 176
+    if float(light_mask.sum()) / float(zone_gray.size) >= 0.40:
         seed = np.median(zone_pixels[light_mask], axis=0)
-        # Reject loud/saturated panels while welcoming soft pastel balloons (e.g. [255,236,238])
-        if float(seed.max() - seed.min()) <= 56.0 and float(np.mean(seed)) >= 182.0:
-            cluster = zone & (np.max(np.abs(context.astype(np.float32) - seed), axis=2) <= 22.0)
-            if float(cluster.sum()) / float(zone_gray.size) >= 0.40:
-                bg_gray = gray[cluster]
-                if float(np.std(bg_gray)) <= 16.5:
+        if float(seed.max() - seed.min()) <= 56.0 and float(np.mean(seed)) >= 180.0:
+            cluster = zone & (np.max(np.abs(context.astype(np.float32) - seed), axis=2) <= tol_light)
+            if float(cluster.sum()) / float(zone_gray.size) >= 0.38:
+                if float(np.std(gray[cluster])) <= max(16.5, 2.2 * sigma):
                     return np.median(context[cluster], axis=0).astype(np.uint8)
 
-    # Dark / black narration box candidate with light text
-    dark_mask = zone_gray <= 68
-    if float(dark_mask.sum()) / float(zone_gray.size) >= 0.50:
+    # 2. Dark / black narration box candidate with light text
+    dark_mask = zone_gray <= 70
+    if float(dark_mask.sum()) / float(zone_gray.size) >= 0.48:
         seed = np.median(zone_pixels[dark_mask], axis=0)
-        if float(seed.max() - seed.min()) <= 26.0 and float(np.mean(seed)) <= 62.0:
-            cluster = zone & (np.max(np.abs(context.astype(np.float32) - seed), axis=2) <= 18.0)
-            if float(cluster.sum()) / float(zone_gray.size) >= 0.48:
-                if float(np.std(gray[cluster])) <= 12.0:
+        if float(seed.max() - seed.min()) <= 30.0 and float(np.mean(seed)) <= 65.0:
+            cluster = zone & (np.max(np.abs(context.astype(np.float32) - seed), axis=2) <= 19.0)
+            if float(cluster.sum()) / float(zone_gray.size) >= 0.46:
+                if float(np.std(gray[cluster])) <= 12.5:
                     return np.median(context[cluster], axis=0).astype(np.uint8)
+
+    # 3. Tight enclosed caption banner / box (outer halo touched dark panel border)
+    inner = arr[y0:y1, x0:x1]
+    trim_y = 2 if bh >= 14 else 0
+    trim_x = 2 if bw >= 18 else 0
+    core = inner[trim_y : bh - trim_y, trim_x : bw - trim_x]
+    if core.size >= 48:
+        core_gray = cv2.cvtColor(core, cv2.COLOR_RGB2GRAY)
+        core_light = core_gray >= 182
+        if float(core_light.sum()) / float(core_gray.size) >= 0.46:
+            seed = np.median(core[core_light], axis=0)
+            if float(seed.max() - seed.min()) <= 50.0 and float(np.mean(seed)) >= 184.0:
+                c_cluster = np.max(np.abs(core.astype(np.float32) - seed), axis=2) <= 20.0
+                has_dark_ink = float((core_gray <= float(np.mean(seed)) - 52.0).mean()) >= 0.03
+                if (
+                    has_dark_ink
+                    and float(c_cluster.mean()) >= 0.44
+                    and float(np.std(core_gray[c_cluster])) <= 13.0
+                ):
+                    return np.median(core[c_cluster], axis=0).astype(np.uint8)
+
+        # 4. Uniform low-saturation mid-tone narration band (e.g. slate-blue caption band
+        # with crisp white or black lettering; rejects saturated colour panels like [240,150,170])
+        med_zg = float(np.median(zone_gray))
+        band_mask = np.abs(zone_gray.astype(np.float32) - med_zg) <= 18.0
+        if float(band_mask.mean()) >= 0.46:
+            seed = np.median(zone_pixels[band_mask], axis=0)
+            # Keep saturation bounded (<= 56, matching pastel balloons) so saturated panels stay untouched
+            if float(seed.max() - seed.min()) <= 56.0:
+                cluster = zone & (np.max(np.abs(context.astype(np.float32) - seed), axis=2) <= 20.0)
+                if float(cluster.sum()) / float(zone_gray.size) >= 0.45 and float(np.std(gray[cluster])) <= 11.5:
+                    seed_lum = float(0.299 * seed[0] + 0.587 * seed[1] + 0.114 * seed[2])
+                    p08, p92 = np.percentile(core_gray, [8, 92])
+                    if (p92 - seed_lum >= 56.0) or (seed_lum - p08 >= 56.0):
+                        return np.median(context[cluster], axis=0).astype(np.uint8)
 
     return None
 
 
+def _dominant_ink_is_light(crop: np.ndarray, background: np.ndarray) -> bool:
+    """Auto-detect whether text strokes are lighter or darker than ``background``."""
+    bg_f = background.astype(np.float32)
+    bg_lum = float(0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2])
+    if bg_lum >= 192.0:
+        return False
+    if bg_lum <= 68.0:
+        return True
+    ch, cw = crop.shape[:2]
+    my = max(0, ch // 6)
+    mx = max(0, min(cw // 8, 12))
+    sub = crop[my : max(my + 1, ch - my), mx : max(mx + 1, cw - mx)]
+    gray = cv2.cvtColor(sub if sub.size else crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    light_support = float(np.sum(np.maximum(0.0, gray - (bg_lum + 34.0))))
+    dark_support = float(np.sum(np.maximum(0.0, (bg_lum - 34.0) - gray)))
+    return light_support > dark_support * 1.15
+
+
 def _extract_clean_ink_mask(crop: np.ndarray, background: np.ndarray) -> np.ndarray:
-    """Extract text ink mask via RGB Euclidean contrast against balloon background."""
+    """Extract text ink mask using multi-channel contrast + Haar-calibrated hysteresis fringe."""
     if crop.size == 0:
         return np.zeros(crop.shape[:2], dtype=np.uint8)
+    sigma = _estimate_noise_sigma(crop)
     bg_f = background.astype(np.float32)
     bg_lum = float(0.299 * bg_f[0] + 0.587 * bg_f[1] + 0.114 * bg_f[2])
     crop_f = crop.astype(np.float32)
-    rgb_dist = np.linalg.norm(crop_f - bg_f[None, None, :], axis=2)
+    diff = crop_f - bg_f[None, None, :]
+    rgb_dist = np.linalg.norm(diff, axis=2)
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    light_ink = _dominant_ink_is_light(crop, background)
 
-    if bg_lum >= 128.0:
-        luma_delta = bg_lum - gray
-        ink = ((rgb_dist >= 34.0) & (luma_delta >= 20.0)).astype(np.uint8) * 255
+    if not light_ink:
+        signed_luma = bg_lum - gray
+        signed_chan = np.max(-diff, axis=2)
+        dist_cut = max(32.0, min(46.0, 4.2 * sigma))
+        luma_cut = 18.0
     else:
-        luma_delta = gray - bg_lum
-        ink = ((rgb_dist >= 48.0) & (luma_delta >= 36.0)).astype(np.uint8) * 255
+        signed_luma = gray - bg_lum
+        signed_chan = np.max(diff, axis=2)
+        dist_cut = max(40.0, min(54.0, 4.8 * sigma))
+        luma_cut = 28.0
+
+    # BallonsTranslator single-channel contrast boost for coloured ink on pastel balloons
+    primary_bool = ((rgb_dist >= dist_cut) & (signed_luma >= luma_cut)) | (
+        (rgb_dist >= dist_cut * 1.08) & (signed_chan >= dist_cut * 0.92) & (signed_luma >= 10.0)
+    )
+    ink = primary_bool.astype(np.uint8) * 255
 
     ch, cw = ink.shape[:2]
     if ch < 6 or cw < 6:
         return ink
+
+    # Strip speech-balloon border lines hugging the crop boundary BEFORE fringe expansion
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     cleaned = np.zeros_like(ink)
     for label_id in range(1, num_labels):
@@ -769,34 +990,107 @@ def _extract_clean_ink_mask(crop: np.ndarray, background: np.ndarray) -> np.ndar
         area = int(stats[label_id, cv2.CC_STAT_AREA])
         if area < 2:
             continue
-        touches_edge = lx == 0 or ly == 0 or (lx + lw >= cw) or (ly + lh >= ch)
-        # Strip speech-balloon border lines hugging the crop boundary.
-        if touches_edge and (
-            (lw >= cw * 0.78 and lh <= max(6, ch * 0.22))
-            or (lh >= ch * 0.78 and lw <= max(6, cw * 0.22))
-            or (lw >= cw * 0.85 and lh >= ch * 0.85)
-        ):
+        touches_top_bot = ly == 0 or (ly + lh >= ch)
+        touches_left_right = lx == 0 or (lx + lw >= cw)
+        is_horiz_border = touches_top_bot and lw >= cw * 0.76 and lh <= min(8, max(4, int(ch * 0.16)))
+        is_vert_border = touches_left_right and lh >= ch * 0.78 and lw <= min(8, max(4, int(cw * 0.16)))
+        is_frame_box = (touches_top_bot and touches_left_right) and lw >= cw * 0.88 and lh >= ch * 0.88
+        if is_horiz_border or is_vert_border or is_frame_box:
             continue
         cleaned[labels == label_id] = 255
 
-    # Require genuine ink contrast (prevents faint screentone noise from masquerading as text)
     ys, xs = np.where(cleaned > 0)
-    if ys.size < 4 or float(np.median(rgb_dist[ys, xs])) < 55.0:
+    if ys.size < 4 or float(np.median(rgb_dist[ys, xs])) < 50.0:
         return np.zeros_like(cleaned)
+
+    # prism-t EDT hysteresis fringe recovery: captures anti-aliased & JPEG mosquito halo
+    # pixels within 1.5px of verified primary strokes without grabbing flat paper noise.
+    dist_to_ink = cv2.distanceTransform((cleaned == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    fringe = (
+        (dist_to_ink <= 1.5)
+        & (rgb_dist >= max(15.0, 2.2 * sigma))
+        & ((signed_luma >= max(7.0, 1.1 * sigma)) | (signed_chan >= max(16.0, 2.4 * sigma)))
+    )
+    cleaned[fringe] = 255
     return cleaned
 
 
+def _isolate_vertical_column_ink(ink_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Strip vertical balloon walls and adjacent-column edge bleed (prism-t Vertical Fence).
+
+    Returns ``(owned_column_ink, foreign_bleed_mask)``.
+    """
+    ch, cw = ink_mask.shape[:2]
+    if ch < 10 or cw < 10 or not np.any(ink_mask):
+        return ink_mask, np.zeros_like(ink_mask)
+
+    work = ink_mask.copy()
+    foreign = np.zeros_like(ink_mask)
+
+    # 1. Estimate central column X anchor from the interior [18%..82%] band
+    x_lo = max(1, int(round(cw * 0.18)))
+    x_hi = min(cw - 1, max(x_lo + 2, int(round(cw * 0.82))))
+    col_mass = cv2.GaussianBlur(work.sum(axis=0).astype(np.float32)[None, :], (1, 5), 1.1)[0]
+    inner_mass = col_mass[x_lo:x_hi]
+    if float(inner_mass.max()) > 0:
+        cx = float(x_lo + int(np.argmax(inner_mass)))
+    else:
+        cx = 0.5 * float(cw)
+
+    # 2. Morphological Vertical Fence: continuous vertical rules (balloon/panel walls)
+    fence_h = max(16, int(round(ch * 0.58)))
+    if ch >= fence_h + 2:
+        vert_rule = cv2.morphologyEx(work, cv2.MORPH_OPEN, np.ones((fence_h, 1), np.uint8)) > 0
+        fence_cols = np.flatnonzero(vert_rule.any(axis=0))
+        left_fences = fence_cols[fence_cols <= int(cx - max(5.0, cw * 0.14))]
+        right_fences = fence_cols[fence_cols >= int(cx + max(5.0, cw * 0.14))]
+        if left_fences.size > 0:
+            cut_l = min(cw, int(left_fences[-1]) + 2)
+            foreign[:, :cut_l] |= work[:, :cut_l]
+            work[:, :cut_l] = 0
+        if right_fences.size > 0:
+            cut_r = max(0, int(right_fences[0]) - 1)
+            foreign[:, cut_r:] |= work[:, cut_r:]
+            work[:, cut_r:] = 0
+
+    # 3. Connected-component core-band ownership voting: purge clipped neighbor-column slivers
+    # hugging x == 0 or x == cw - 1 whose mass sits outside the main column band.
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(work, connectivity=8)
+    max_edge_sliver_w = max(8, int(round(cw * 0.25)))
+    core_half = max(6.0, cw * 0.29)
+    for lid in range(1, num_labels):
+        lx = int(stats[lid, cv2.CC_STAT_LEFT])
+        lw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        lh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        cc_cx = float(centroids[lid][0])
+        touches_left = lx <= 1
+        touches_right = (lx + lw) >= cw - 1
+        if not (touches_left or touches_right):
+            continue
+        # Long border fragment or outer neighbor-column character sliver
+        if (lw <= max_edge_sliver_w and abs(cc_cx - cx) > core_half) or (
+            lh >= ch * 0.52 and lw <= max(6, int(cw * 0.16))
+        ):
+            comp = labels == lid
+            foreign[comp] = 255
+            work[comp] = 0
+
+    if cv2.countNonZero(work) < 6:
+        return ink_mask, np.zeros_like(ink_mask)
+    return work, foreign
+
+
 def _project_char_spans(ink_mask: np.ndarray, orientation: str, char_thickness: float) -> list[tuple[int, int]]:
-    """Segment a vertical or horizontal line mask into 1D glyph intervals."""
-    axis_sum = ink_mask.sum(axis=1 if orientation == "vertical" else 0)
-    length = int(axis_sum.shape[0])
+    """Segment a vertical or horizontal line mask into 1D glyph intervals via smoothed valleys."""
+    raw_axis = ink_mask.sum(axis=1 if orientation == "vertical" else 0).astype(np.float32)
+    length = int(raw_axis.shape[0])
     if length <= 0:
         return []
-    noise_floor = max(255, int(round(char_thickness * 0.04)) * 255)
+    noise_floor = float(max(255, int(round(char_thickness * 0.04)) * 255))
     raw_spans: list[tuple[int, int]] = []
     in_span = False
     start = 0
-    for idx, val in enumerate(axis_sum):
+    for idx, val in enumerate(raw_axis):
         if val >= noise_floor and not in_span:
             in_span = True
             start = idx
@@ -810,32 +1104,42 @@ def _project_char_spans(ink_mask: np.ndarray, orientation: str, char_thickness: 
         return []
 
     ref = max(10.0, float(char_thickness))
-    max_gap = max(3, int(round(ref * 0.18)))
-    max_merged = ref * 1.12
+    # Refine vertical single-glyph pitch from well-separated single characters in the same column
+    if orientation == "vertical":
+        single_lengths = [b - a for a, b in raw_spans if ref * 0.55 <= (b - a) <= ref * 1.25]
+        if len(single_lengths) >= 2:
+            med_single = float(np.median(single_lengths))
+            ref = max(10.0, min(ref, med_single * 1.06))
+
+    max_gap = max(2, int(round(ref * (0.14 if orientation == "vertical" else 0.18))))
+    max_merged = ref * (1.06 if orientation == "vertical" else 1.12)
     merged: list[tuple[int, int]] = []
     for a, b in raw_spans:
         if merged:
             pa, pb = merged[-1]
             gap = a - pb
-            # Merge left/right or top/bottom detached radicals when combined width fits one CJK cell.
-            if gap <= max_gap and (b - pa) <= max_merged and ((pb - pa) < ref * 0.62 or (b - a) < ref * 0.62):
+            if gap <= max_gap and (b - pa) <= max_merged and ((pb - pa) < ref * 0.58 or (b - a) < ref * 0.58):
                 merged[-1] = (pa, b)
                 continue
         merged.append((a, b))
 
-    # Split touching multi-character blobs (> 1.65x thickness) at minimum projection valley.
+    # Smoothed projection profile for contrast-valley splitting (prism-t)
+    smooth_axis = cv2.GaussianBlur(raw_axis[None, :], (1, 5), 1.0)[0] if length >= 5 else raw_axis
+    # Upright CJK vertical glyphs are square (~0.90..1.15x width); two touching stacked glyphs
+    # are ~1.7..2.1x width.  A 1.40x threshold cleanly splits touching vertical pairs!
+    split_mult = 1.40 if orientation == "vertical" else 1.62
     final_spans: list[tuple[int, int]] = []
     for a, b in merged:
         span_len = b - a
-        if span_len > ref * 1.65 and span_len >= 18:
-            n_parts = max(2, min(8, int(round(span_len / ref))))
+        if span_len > ref * split_mult and span_len >= 16:
+            n_parts = max(2, min(10, int(round(span_len / ref))))
             cur_a = a
             for part_idx in range(1, n_parts):
                 ideal = a + int(round(span_len * part_idx / n_parts))
-                win = max(3, int(round(ref * 0.24)))
+                win = max(3, int(round(ref * 0.26)))
                 lo = max(cur_a + 4, ideal - win)
                 hi = min(b - 4, ideal + win)
-                split_at = (lo + int(np.argmin(axis_sum[lo:hi]))) if lo < hi else ideal
+                split_at = (lo + int(np.argmin(smooth_axis[lo:hi]))) if lo < hi else ideal
                 if split_at > cur_a + 2:
                     final_spans.append((cur_a, split_at))
                     cur_a = split_at
@@ -849,32 +1153,51 @@ def _project_char_spans(ink_mask: np.ndarray, orientation: str, char_thickness: 
 def _reassemble_vertical_crop_upright(
     crop_rgb: np.ndarray, page_y0: int = 0
 ) -> tuple[np.ndarray, list[tuple[float, float]], list[tuple[int, int]]] | None:
-    """Slice an upright vertical text column and lay out its glyphs horizontally."""
+    """Isolate single vertical column, scrub neighbor bleed, and lay out glyphs horizontally."""
     ch, cw = crop_rgb.shape[:2]
     if ch < 10 or cw < 8:
         return None
     bg = _panel_colour(crop_rgb, (0, 0, cw, ch))
     if bg is None:
         gray_med = np.median(crop_rgb.reshape(-1, 3), axis=0)
-        if float(np.mean(gray_med)) < 175 and float(np.mean(gray_med)) > 70:
+        if 70.0 < float(np.mean(gray_med)) < 175.0:
             return None
         bg = gray_med.astype(np.uint8)
-    ink = _extract_clean_ink_mask(crop_rgb, bg)
+    raw_ink = _extract_clean_ink_mask(crop_rgb, bg)
+    ink, foreign = _isolate_vertical_column_ink(raw_ink)
     xs = np.where(ink.sum(axis=0) > 0)[0]
     ys = np.where(ink.sum(axis=1) > 0)[0]
     if xs.size < 3 or ys.size < 3:
         return None
+
+    # Scrub isolated foreign bleed / balloon walls with balloon background before slicing tiles
+    clean_rgb = crop_rgb.copy()
+    if np.any(foreign):
+        scrub_mask = cv2.dilate(foreign, np.ones((3, 3), np.uint8), iterations=1) & (ink == 0)
+        clean_rgb[scrub_mask > 0] = bg
+
+    # Invert light-on-dark/midtone columns to dark-on-white for much higher PP-OCRv3 accuracy
+    if _dominant_ink_is_light(clean_rgb, bg):
+        gray_f = cv2.cvtColor(clean_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        bg_lum = float(0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2])
+        denom = max(35.0, 255.0 - bg_lum)
+        norm_inv = np.clip(255.0 - np.maximum(0.0, gray_f - bg_lum) * (235.0 / denom), 0.0, 255.0).astype(np.uint8)
+        clean_rgb = np.stack([norm_inv, norm_inv, norm_inv], axis=2)
+        bg_tuple = (255, 255, 255)
+    else:
+        bg_tuple = tuple(int(v) for v in bg)
+
+    core_w = float(int(xs[-1]) - int(xs[0]) + 1)
     x0 = max(0, int(xs[0]) - 2)
     x1 = min(cw, int(xs[-1]) + 3)
-    char_w = max(10.0, float(x1 - x0))
+    char_w = max(10.0, core_w)
     spans = _project_char_spans(ink[:, x0:x1], "vertical", char_w)
     if not spans:
         return None
     max_span_h = max((b - a) for a, b in spans)
-    canvas_h = max(34, max_span_h + 14)
-    bg_tuple = tuple(int(v) for v in bg)
+    canvas_h = max(36, max_span_h + 14)
     margin_w = 16
-    gap_w = 4
+    gap_w = 6
     tiles: list[np.ndarray] = [np.full((canvas_h, margin_w, 3), bg_tuple, dtype=np.uint8)]
     tile_x_ranges: list[tuple[float, float]] = []
     page_y_spans: list[tuple[int, int]] = []
@@ -882,7 +1205,7 @@ def _reassemble_vertical_crop_upright(
     for a, b in spans:
         ya = max(0, a - 1)
         yb = min(ch, b + 1)
-        glyph = crop_rgb[ya:yb, x0:x1]
+        glyph = clean_rgb[ya:yb, x0:x1]
         gh, gw = glyph.shape[:2]
         if gh <= 0 or gw <= 0:
             continue
@@ -897,17 +1220,61 @@ def _reassemble_vertical_crop_upright(
     if len(tiles) <= 1:
         return None
     tiles.append(np.full((canvas_h, margin_w, 3), bg_tuple, dtype=np.uint8))
-    return np.concatenate(tiles, axis=1), tile_x_ranges, page_y_spans
+    strip = np.concatenate(tiles, axis=1)
+    # prism-t small-line 2x cubic supersampling when vertical glyph height is tiny (< 28px)
+    if strip.shape[0] < 42:
+        strip = cv2.resize(strip, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        tile_x_ranges = [(ta * 2.0, tb * 2.0) for ta, tb in tile_x_ranges]
+    return strip, tile_x_ranges, page_y_spans
+
+
+def _map_strip_xs_to_page_ys(
+    char_xs: tuple[float, ...],
+    tile_x_ranges: list[tuple[float, float]],
+    page_y_spans: list[tuple[int, int]],
+) -> tuple[float, ...] | None:
+    """Piecewise-linearly map horizontal strip CTC X positions back to vertical page Y centers."""
+    if not char_xs or not tile_x_ranges or len(tile_x_ranges) != len(page_y_spans):
+        return None
+    n = len(tile_x_ranges)
+    mapped: list[float] = []
+    for x in char_xs:
+        best_k = 0
+        best_dist = 1e18
+        for k, (ta, tb) in enumerate(tile_x_ranges):
+            if ta <= x <= tb:
+                best_k = k
+                best_dist = 0.0
+                break
+            d = (ta - x) if x < ta else (x - tb)
+            if d < best_dist:
+                best_dist = d
+                best_k = k
+        ta, tb = tile_x_ranges[best_k]
+        py0, py1 = page_y_spans[best_k]
+        t = max(0.08, min(0.92, (x - ta) / max(1.0, tb - ta)))
+        mapped.append(float(py0) + t * float(py1 - py0))
+    return tuple(mapped)
 
 
 def _strip_text_and_xs(text: str, xs: tuple[float, ...], is_vertical: bool = False) -> tuple[str, tuple[float, ...]]:
-    """Strip OCR whitespace noise while keeping character X coordinates 1-to-1 aligned."""
+    """Strip OCR whitespace & vertical tile-seam separator noise while keeping X coords aligned."""
     if not text:
         return "", ()
     if len(xs) != len(text):
-        return text.strip(), ()
+        cleaned = text.strip()
+        if is_vertical and any(_is_cjk(c) for c in cleaned):
+            cleaned = "".join(c for c in cleaned if c not in _VERTICAL_HALLUCINATED_SEPARATORS and not c.isspace())
+        return cleaned, ()
     has_latin = any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in text)
-    if is_vertical or not has_latin:
+    has_cjk = any(_is_cjk(ch) for ch in text)
+    if is_vertical:
+        pairs = [
+            (ch, x)
+            for ch, x in zip(text, xs)
+            if not ch.isspace() and not (has_cjk and ch in _VERTICAL_HALLUCINATED_SEPARATORS)
+        ]
+    elif not has_latin:
         pairs = [(ch, x) for ch, x in zip(text, xs) if not ch.isspace()]
     else:
         pairs = list(zip(text, xs))
@@ -948,7 +1315,7 @@ def _align_char_xs_to_span_indices(
             dp[i][j] = best_prev + abs(char_xs[i] - centers[j])
             parent[i][j] = best_idx
     last_j = min(range(n_chars - 1, n_spans), key=lambda j: dp[n_chars - 1][j])
-    max_tol = max((b - a) for a, b in ref_ranges) * 1.45 + 16.0
+    max_tol = max((b - a) for a, b in ref_ranges) * 1.55 + 18.0
     chosen = [0] * n_chars
     cur = last_j
     for i in range(n_chars - 1, -1, -1):
@@ -1055,6 +1422,154 @@ def _recognize_with_ctc_positions(
     return results
 
 
+def _split_and_trim_vertical_boxes(tile_rgb: np.ndarray, dt_boxes: Any) -> list[np.ndarray]:
+    """Split multi-column merged vertical DBNet boxes and trim inter-column neighbor overlaps."""
+    th, tw = tile_rgb.shape[:2]
+    gray_full = cv2.cvtColor(tile_rgb, cv2.COLOR_RGB2GRAY)
+    expanded_boxes: list[np.ndarray] = []
+
+    # Step 1: Split merged 2- or 3-column vertical speech-bubble boxes at clear paper valleys
+    for raw_box in dt_boxes:
+        poly = _coerce_polygon(raw_box)
+        if poly is None:
+            continue
+        bx0, by0, bx1, by1 = _poly_bounds(poly, tw, th, pad=0)
+        bw, bh = bx1 - bx0, by1 - by0
+        # Multi-column vertical bubbles can appear roughly square (e.g. 3 cols x 3 chars) or tall
+        p = np.asarray(poly, dtype=np.float32)
+        top_angle = abs(math.degrees(math.atan2(float(p[1][1] - p[0][1]), float(p[1][0] - p[0][0]))))
+        if top_angle > 90:
+            top_angle = 180 - top_angle
+        is_axis_aligned = top_angle <= 15.0 or abs(top_angle - 90.0) <= 15.0
+        if is_axis_aligned and bh >= 44 and 46 <= bw <= 150 and bh >= bw * 0.68:
+            bg = _panel_colour(tile_rgb, (bx0, by0, bx1, by1))
+            if bg is not None:
+                crop = tile_rgb[by0:by1, bx0:bx1]
+                ink = _extract_clean_ink_mask(crop, bg)
+                if bh >= 24:
+                    fence = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(16, int(bh * 0.65)), 1), np.uint8))
+                    ink = cv2.bitwise_and(ink, cv2.bitwise_not(fence))
+                col_prof = cv2.GaussianBlur((ink > 0).sum(axis=0).astype(np.float32)[None, :], (1, 5), 1.0)[0]
+                active = col_prof >= max(1.5, bh * 0.045)
+                runs: list[tuple[int, int]] = []
+                in_r = False
+                rs = 0
+                for xi, flag in enumerate(active):
+                    if flag and not in_r:
+                        in_r = True
+                        rs = xi
+                    elif not flag and in_r:
+                        in_r = False
+                        if xi - rs >= 3:
+                            runs.append((rs, xi))
+                if in_r and bw - rs >= 3:
+                    runs.append((rs, bw))
+                # Merge left/right radicals of a single vertical column (gap <= 3px, merged width <= 34px)
+                col_runs: list[tuple[int, int]] = []
+                for ra, rb in runs:
+                    if col_runs and (ra - col_runs[-1][1]) <= 3 and (rb - col_runs[-1][0]) <= min(34, int(bh * 0.36)):
+                        col_runs[-1] = (col_runs[-1][0], rb)
+                    else:
+                        col_runs.append((ra, rb))
+                valid_cols = [
+                    (ra, rb)
+                    for ra, rb in col_runs
+                    if 10 <= (rb - ra) <= 44 and float(col_prof[ra:rb].sum()) >= max(28.0, bh * 1.1)
+                ]
+                if 2 <= len(valid_cols) <= 3:
+                    # Verify clean whitespace valley between every adjacent column pair
+                    valleys_ok = True
+                    cuts: list[int] = [0]
+                    for ci in range(len(valid_cols) - 1):
+                        la, lb = valid_cols[ci]
+                        ra, rb = valid_cols[ci + 1]
+                        if ra - lb < 2:
+                            valleys_ok = False
+                            break
+                        peak_min = min(float(col_prof[la:lb].max()), float(col_prof[ra:rb].max()))
+                        v_slice = col_prof[lb : ra + 1]
+                        v_min = float(v_slice.min()) if v_slice.size else peak_min
+                        if v_min > max(1.2, peak_min * 0.14):
+                            valleys_ok = False
+                            break
+                        cuts.append(lb + int(np.argmin(v_slice)))
+                    cuts.append(bw)
+                    if valleys_ok:
+                        for ci in range(len(valid_cols)):
+                            ca = max(0, valid_cols[ci][0] - 3, cuts[ci])
+                            cb = min(bw, valid_cols[ci][1] + 3, cuts[ci + 1])
+                            if cb - ca >= 12:
+                                expanded_boxes.append(_rect_to_poly(bx0 + ca, by0, bx0 + cb, by1))
+                        continue
+        expanded_boxes.append(np.asarray(poly, dtype=np.float32))
+
+    # Step 2: Trim horizontal X overlap between detected side-by-side vertical columns
+    n = len(expanded_boxes)
+    if n <= 1:
+        return np.asarray(expanded_boxes, dtype=np.float32) if expanded_boxes else np.empty((0, 4, 2), dtype=np.float32)
+    bounds = [_poly_bounds(_coerce_polygon(b) or (), tw, th, pad=0) for b in expanded_boxes]
+    is_vert = [_orientation(_coerce_polygon(b) or ()) == "vertical" for b in expanded_boxes]
+    trim_x0 = [float(b[0]) for b in bounds]
+    trim_x1 = [float(b[2]) for b in bounds]
+
+    for i in range(n):
+        if not is_vert[i]:
+            continue
+        ax0, ay0, ax1, ay1 = bounds[i]
+        aw, ah = ax1 - ax0, ay1 - ay0
+        if aw < 10 or ah < 20:
+            continue
+        for j in range(i + 1, n):
+            if not is_vert[j]:
+                continue
+            bx0, by0, bx1, by1 = bounds[j]
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw < 10 or bh < 20:
+                continue
+            y_ov = min(ay1, by1) - max(ay0, by0)
+            if y_ov < 0.38 * min(ah, bh):
+                continue
+            acx = 0.5 * (ax0 + ax1)
+            bcx = 0.5 * (bx0 + bx1)
+            if abs(acx - bcx) < 12.0:
+                continue
+            left_i = acx < bcx
+            lx1 = ax1 if left_i else bx1
+            rx0 = bx0 if left_i else ax0
+            x_ov = lx1 - rx0
+            if x_ov <= -2 or x_ov >= 0.58 * min(aw, bw):
+                continue
+            lcx, rcx = (acx, bcx) if left_i else (bcx, acx)
+            search_lo = max(0, int(round(lcx + 0.22 * (rcx - lcx))))
+            search_hi = min(tw, int(round(lcx + 0.78 * (rcx - lcx))))
+            ya = max(ay0, by0)
+            yb = min(ay1, by1)
+            if search_hi > search_lo + 2 and yb > ya + 4:
+                band_g = gray_full[ya:yb, search_lo:search_hi]
+                med_paper = float(np.median(band_g))
+                # Works for both dark ink on light paper and light ink on dark paper
+                contrast_col = np.abs(band_g.astype(np.float32) - med_paper).sum(axis=0)
+                split_x = float(search_lo + int(np.argmin(contrast_col)))
+            else:
+                split_x = 0.5 * (lcx + rcx)
+            if left_i:
+                trim_x1[i] = min(trim_x1[i], split_x + 1.0)
+                trim_x0[j] = max(trim_x0[j], split_x - 1.0)
+            else:
+                trim_x1[j] = min(trim_x1[j], split_x + 1.0)
+                trim_x0[i] = max(trim_x0[i], split_x - 1.0)
+
+    out_boxes: list[np.ndarray] = []
+    for i, b in enumerate(expanded_boxes):
+        if is_vert[i] and (trim_x1[i] - trim_x0[i]) >= 10.0:
+            _, ay0, _, ay1 = bounds[i]
+            if trim_x0[i] > bounds[i][0] + 0.5 or trim_x1[i] < bounds[i][2] - 0.5:
+                out_boxes.append(_rect_to_poly(trim_x0[i], float(ay0), trim_x1[i], float(ay1)))
+                continue
+        out_boxes.append(b)
+    return np.asarray(out_boxes, dtype=np.float32) if out_boxes else np.empty((0, 4, 2), dtype=np.float32)
+
+
 def _sample_ink_style(
     crop: np.ndarray,
     ink_mask: np.ndarray,
@@ -1062,82 +1577,169 @@ def _sample_ink_style(
     fonts: dict[str, Path],
     spans: list[tuple[int, int]] | None = None,
     orientation: str = "horizontal",
-) -> tuple[tuple[int, int, int], Path, int]:
-    """Measure exact core ink RGB (including maroon/brown/white) and per-glyph stroke weight."""
+) -> tuple[tuple[int, int, int], Path, int, tuple[int, int, int] | None, int]:
+    """Measure core ink RGB, EDT physical stroke width -> font weight, and outer halo outline."""
     ys, xs = np.where(ink_mask > 0)
-    bg_lum = float(0.299 * background[0] + 0.587 * background[1] + 0.114 * background[2])
+    light_ink = _dominant_ink_is_light(crop, background)
     if ys.size < 4:
-        fallback = (22, 22, 22) if bg_lum >= 128.0 else (244, 244, 244)
-        return fallback, fonts["medium"], 0
-    ink_pixels = crop[ys, xs]
-    # 12th percentile on light backgrounds (88th on dark) captures solid stroke-core RGB
-    # without anti-aliased edge wash-out, preserving coloured ink like maroon [95,42,45].
-    pct = 12 if bg_lum >= 128.0 else 88
-    sampled = np.percentile(ink_pixels, pct, axis=0)
-    colour = tuple(int(max(4, min(250, round(float(c))))) for c in sampled)
+        fallback = (248, 248, 248) if light_ink else (22, 22, 22)
+        return fallback, fonts["medium"], 0, None, 0
+
+    # Exact L2 Euclidean Distance Transform for physical stroke-width & core colour sampling
+    edt = cv2.distanceTransform((ink_mask > 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    edt_vals = edt[ys, xs]
+    core_cut = max(0.95, float(np.percentile(edt_vals, 55)))
+    core_mask = (ink_mask > 0) & (edt >= core_cut)
+    ink_pixels = crop[core_mask] if int(core_mask.sum()) >= 4 else crop[ys, xs]
+
+    if not light_ink:
+        sampled = np.percentile(ink_pixels, 15, axis=0)
+        colour = tuple(int(max(4, min(245, round(float(c))))) for c in sampled)
+    else:
+        sampled = np.percentile(ink_pixels, 88, axis=0)
+        colour = tuple(int(max(15, min(254, round(float(c))))) for c in sampled)
+
     minor_span = float(
         (int(xs.max()) - int(xs.min()) + 1) if orientation == "vertical" else (int(ys.max()) - int(ys.min()) + 1)
     )
-    if spans:
-        active_major = float(sum(max(2, b - a) for a, b in spans))
-        glyph_area = max(1.0, active_major * max(6.0, minor_span))
+    # Measure FWHM physical stroke width on half-maximum contrast core (excluding the
+    # 1.5px hysteresis fringe and immune to high stroke-count characters like 體/醬/難!)
+    rgb_contrast = np.linalg.norm(crop.astype(np.float32) - background.astype(np.float32)[None, None, :], axis=2)
+    half_max = 0.52 * float(np.percentile(rgb_contrast[ys, xs], 90))
+    fwhm_mask = ((ink_mask > 0) & (rgb_contrast >= half_max)).astype(np.uint8)
+    if int(fwhm_mask.sum()) >= 6:
+        fwhm_edt = cv2.distanceTransform(fwhm_mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        dil_fwhm = cv2.dilate(fwhm_edt, np.ones((3, 3), np.uint8))
+        ridge = (fwhm_mask > 0) & (fwhm_edt >= dil_fwhm - 1e-4)
+        stroke_px = (
+            2.0 * float(np.median(fwhm_edt[ridge]))
+            if np.any(ridge)
+            else 2.0 * float(np.median(fwhm_edt[fwhm_mask > 0]))
+        )
     else:
-        glyph_area = float((int(ys.max()) - int(ys.min()) + 1) * (int(xs.max()) - int(xs.min()) + 1))
-    density = float(ys.size) / max(1.0, glyph_area)
+        stroke_px = 1.8
+    sw_ratio = stroke_px / max(10.0, minor_span)
+
+    # Detect uniform outer halo / stroke outline around glyphs (e.g. white halo around black ink)
+    outline_color: tuple[int, int, int] | None = None
+    outline_px = 0
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    ring_inner = cv2.dilate(ink_mask, k3, iterations=1)
+    ring_outer = cv2.dilate(ink_mask, k3, iterations=2)
+    halo_ring = (ring_outer > 0) & (ring_inner == 0)
+    if int(halo_ring.sum()) >= 14:
+        halo_px = crop[halo_ring]
+        halo_med = np.median(halo_px, axis=0)
+        halo_gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)[halo_ring]
+        bg_dist = float(np.linalg.norm(halo_med - background.astype(np.float32)))
+        ink_dist = float(np.linalg.norm(halo_med - np.asarray(colour, dtype=np.float32)))
+        if bg_dist >= 48.0 and ink_dist >= 68.0 and float(np.std(halo_gray)) <= 20.0:
+            outline_color = tuple(int(max(0, min(255, round(float(c))))) for c in halo_med)
+            outline_px = max(1, min(3, int(round(minor_span * 0.06))))
+
     distinct_weights = len({str(p) for p in fonts.values()}) > 1
-    if density >= 0.37:
-        return colour, fonts["black"], (0 if distinct_weights else 1)
-    if density >= 0.25:
-        return colour, fonts["bold"], (0 if distinct_weights else 1)
-    if density >= 0.13:
-        return colour, fonts["medium"], 0
-    return colour, fonts["regular"], 0
+    if sw_ratio >= 0.162:
+        return colour, fonts["black"], (0 if distinct_weights else 1), outline_color, outline_px
+    if sw_ratio >= 0.120:
+        return colour, fonts["bold"], (0 if distinct_weights else 1), outline_color, outline_px
+    if sw_ratio >= 0.104:
+        return colour, fonts["medium"], 0, outline_color, outline_px
+    return colour, fonts["regular"], 0, outline_color, outline_px
 
 
-def _inpaint_erase_region(
-    image: Image.Image,
-    arr: np.ndarray,
-    region: tuple[int, int, int, int],
-    ink_mask: np.ndarray,
-    major_clamp: tuple[int, int] | None = None,
-    orientation: str = "horizontal",
-) -> bool:
-    """Seamlessly erase a single character's strokes without touching neighbors."""
-    x0, y0, x1, y1 = region
-    if x1 <= x0 or y1 <= y0 or cv2.countNonZero(ink_mask) < 4:
-        return False
-    h, w = arr.shape[:2]
-    pad = 4
-    xa, ya = max(0, x0 - pad), max(0, y0 - pad)
-    xb, yb = min(w, x1 + pad), min(h, y1 + pad)
-    ctx = arr[ya:yb, xa:xb].copy()
-    full_mask = np.zeros(ctx.shape[:2], dtype=np.uint8)
-    full_mask[y0 - ya : y1 - ya, x0 - xa : x1 - xa] = ink_mask
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    dilated = cv2.dilate(full_mask, kernel, iterations=2)
-    # Strictly prevent dilation from bleeding into adjacent preserved glyphs!
-    if major_clamp is not None:
-        ca, cb = major_clamp
-        if orientation == "vertical":
-            lo = max(0, (y0 - ya) + ca - 1)
-            hi = min(dilated.shape[0], (y0 - ya) + cb + 1)
-            dilated[:lo, :] = 0
-            dilated[hi:, :] = 0
-        else:
-            lo = max(0, (x0 - xa) + ca - 1)
-            hi = min(dilated.shape[1], (x0 - xa) + cb + 1)
-            dilated[:, :lo] = 0
-            dilated[:, hi:] = 0
-    if cv2.countNonZero(dilated) < 4:
-        return False
-    inpainted = cv2.inpaint(ctx, dilated, inpaintRadius=3.0, flags=cv2.INPAINT_TELEA)
-    alpha = cv2.GaussianBlur(dilated.astype(np.float32) / 255.0, (3, 3), 0.75)[..., None]
-    blended = np.clip(inpainted.astype(np.float32) * alpha + ctx.astype(np.float32) * (1.0 - alpha), 0, 255).astype(
-        np.uint8
-    )
-    arr[ya:yb, xa:xb] = blended
-    image.paste(Image.fromarray(blended), (xa, ya))
-    return True
+_LAPLACE_KERNEL = np.array([[0.0, 0.25, 0.0], [0.25, 0.0, 0.25], [0.0, 0.25, 0.0]], dtype=np.float32)
+
+
+def _solve_clean_plate(
+    ctx: np.ndarray,
+    erase_mask: np.ndarray,
+    preserved_ink_mask: np.ndarray,
+    sigma: float,
+) -> np.ndarray:
+    """Restore clean balloon substrate inside ``erase_mask`` without neighbor-ink bleed.
+
+    Combines BallonsTranslator's background-variance flat-fill gate with prism-t's
+    two-level coarse-to-fine discrete Laplace Dirichlet solver (``Delta u = 0``),
+    treating ``preserved_ink_mask`` as non-observable during boundary interpolation
+    and writing back strictly inside ``erase_mask`` (``L_inf == 0`` elsewhere).
+    """
+    unk = erase_mask > 0
+    if not np.any(unk):
+        return ctx.copy()
+
+    # Exclude preserved adjacent glyphs from Dirichlet boundary conditions so dark
+    # neighbor strokes never bleed gray shadows into the erased character cell!
+    non_paper = unk | (preserved_ink_mask > 0)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    obs_ring = (cv2.dilate(unk.astype(np.uint8) * 255, k5, iterations=1) > 0) & (~non_paper)
+    if int(obs_ring.sum()) < 6:
+        obs_ring = ~non_paper
+    if int(obs_ring.sum()) < 6:
+        return cv2.inpaint(ctx, erase_mask, inpaintRadius=3.0, flags=cv2.INPAINT_TELEA)
+
+    ring_px = ctx[obs_ring].astype(np.float32)
+    ring_med = np.median(ring_px, axis=0)
+    ring_std = float(np.mean(np.std(ring_px, axis=0)))
+
+    # Residue self-audit (prism-t): catch any un-erased mosquito pixels within 2px of erase_mask
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    audit_zone = (cv2.dilate(unk.astype(np.uint8) * 255, k3, iterations=1) > 0) & (~non_paper)
+    if np.any(audit_zone) and ring_std <= 18.0:
+        dev = np.linalg.norm(ctx.astype(np.float32) - ring_med[None, None, :], axis=2)
+        residue = audit_zone & (dev > max(28.0, 3.8 * sigma + 1.6 * ring_std))
+        if np.any(residue):
+            unk = unk | residue
+            non_paper = unk | (preserved_ink_mask > 0)
+
+    ys, xs = np.nonzero(unk)
+    ch, cw = ctx.shape[:2]
+    y0, y1 = max(0, int(ys.min()) - 2), min(ch, int(ys.max()) + 3)
+    x0, x1 = max(0, int(xs.min()) - 2), min(cw, int(xs.max()) + 3)
+
+    sub_orig = ctx[y0:y1, x0:x1].astype(np.float32)
+    sub_solve = non_paper[y0:y1, x0:x1]
+    sub_unk = unk[y0:y1, x0:x1]
+
+    if ring_std > 28.0:
+        # High-variance textured region fallback (still protecting preserved neighbor ink!)
+        telea_in = ctx[y0:y1, x0:x1].copy()
+        telea_in[preserved_ink_mask[y0:y1, x0:x1] > 0] = ring_med.astype(np.uint8)
+        solved_u8 = cv2.inpaint(telea_in, sub_unk.astype(np.uint8) * 255, inpaintRadius=3.0, flags=cv2.INPAINT_TELEA)
+        out = ctx.copy()
+        out_sub = out[y0:y1, x0:x1]
+        out_sub[sub_unk] = solved_u8[sub_unk]
+        return out
+
+    work = sub_orig.copy()
+    work[sub_solve] = ring_med
+
+    if ring_std <= 3.6:
+        # Flat solid balloon fast path: 10 harmonic boundary-smoothing steps
+        for _ in range(10):
+            nxt = cv2.filter2D(work, cv2.CV_32F, _LAPLACE_KERNEL, borderType=cv2.BORDER_REPLICATE)
+            work[sub_solve] = nxt[sub_solve]
+    else:
+        # Smooth gradient / shaded balloon: 2-level coarse-to-fine Laplace Dirichlet solver
+        sh, sw = work.shape[:2]
+        if sh >= 12 and sw >= 12 and int(sub_solve.sum()) >= 48:
+            ch2, cw2 = max(4, sh // 2), max(4, sw // 2)
+            coarse = cv2.resize(work, (cw2, ch2), interpolation=cv2.INTER_AREA)
+            coarse_orig = coarse.copy()
+            coarse_mask = cv2.resize(sub_solve.astype(np.uint8), (cw2, ch2), interpolation=cv2.INTER_NEAREST) > 0
+            for _ in range(32):
+                coarse = cv2.filter2D(coarse, cv2.CV_32F, _LAPLACE_KERNEL, borderType=cv2.BORDER_REPLICATE)
+                coarse[~coarse_mask] = coarse_orig[~coarse_mask]
+            up = cv2.resize(coarse, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            work[sub_solve] = up[sub_solve]
+        for _ in range(24):
+            nxt = cv2.filter2D(work, cv2.CV_32F, _LAPLACE_KERNEL, borderType=cv2.BORDER_REPLICATE)
+            work[sub_solve] = nxt[sub_solve]
+
+    # Strict mask-only writeback: untouched pixels outside sub_unk have L_inf == 0!
+    out = ctx.copy()
+    out_sub = out[y0:y1, x0:x1]
+    out_sub[sub_unk] = np.clip(np.round(work[sub_unk]), 0, 255).astype(np.uint8)
+    return out
 
 
 def _fit_font_for_ink_size(
@@ -1148,9 +1750,8 @@ def _fit_font_for_ink_size(
     orientation: str,
     stroke_width: int = 0,
 ) -> ImageFont.FreeTypeFont:
-    """Select FreeType em-size so rendered CJK visible ink bbox matches original ink height/width."""
-    # NotoSansCJK visible CJK ink height is ~0.83x em-size; start at 1.24x target ink size.
-    start_size = max(10, min(160, int(round(target_ink_minor * 1.24))))
+    """Select FreeType em-size so rendered CJK tight ink bbox matches original ink dimensions."""
+    start_size = max(10, min(168, int(round(target_ink_minor * 1.26))))
     probe = Image.new("L", (8, 8), 0)
     draw = ImageDraw.Draw(probe)
     sample_ch = ch if _is_cjk(ch) else "国"
@@ -1177,31 +1778,38 @@ def _draw_supersampled_glyph(
     orientation: str,
     fill: tuple[int, int, int],
     stroke_width: int = 0,
+    outline_color: tuple[int, int, int] | None = None,
+    outline_width: int = 0,
 ) -> None:
-    """Render a single glyph at 2x resolution and Lanczos-composite onto ``image``."""
+    """Render a single glyph (with optional halo outline) at 2x and Lanczos-composite."""
     x0, y0, x1, y1 = box
     bw, bh = x1 - x0, y1 - y0
     if bw <= 3 or bh <= 3 or not ch:
         return
+    draw_ch = CJK_H2V.get(ch, ch) if orientation == "vertical" else ch
     max_major = float(bh if orientation == "vertical" else bw)
-    base_font = _fit_font_for_ink_size(font_path, ch, target_ink_minor, max_major, orientation, stroke_width)
+    base_font = _fit_font_for_ink_size(font_path, draw_ch, target_ink_minor, max_major, orientation, stroke_width)
     ss_font = _load_font(font_path, max(12, int(base_font.size * 2)))
     ss_stroke = stroke_width * 2
+    ss_outline = (outline_width * 2) + ss_stroke if (outline_color is not None and outline_width > 0) else 0
 
-    pad = 4
+    pad = 4 + outline_width
     cw2 = (bw + pad * 2) * 2
     ch2 = (bh + pad * 2) * 2
     layer = Image.new("RGBA", (cw2, ch2), (fill[0], fill[1], fill[2], 0))
     ldraw = ImageDraw.Draw(layer)
-    bbox = ldraw.textbbox((0, 0), ch, font=ss_font, stroke_width=ss_stroke)
+    bbox = ldraw.textbbox((0, 0), draw_ch, font=ss_font, stroke_width=ss_stroke)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     tx = (cw2 - tw) / 2.0 - bbox[0]
     ty = (ch2 - th) / 2.0 - bbox[1]
+    if ss_outline > 0 and outline_color is not None:
+        rgba_out = (outline_color[0], outline_color[1], outline_color[2], 255)
+        ldraw.text((tx, ty), draw_ch, font=ss_font, fill=rgba_out, stroke_width=ss_outline, stroke_fill=rgba_out)
     rgba_fill = (fill[0], fill[1], fill[2], 255)
     if ss_stroke > 0:
-        ldraw.text((tx, ty), ch, font=ss_font, fill=rgba_fill, stroke_width=ss_stroke, stroke_fill=rgba_fill)
+        ldraw.text((tx, ty), draw_ch, font=ss_font, fill=rgba_fill, stroke_width=ss_stroke, stroke_fill=rgba_fill)
     else:
-        ldraw.text((tx, ty), ch, font=ss_font, fill=rgba_fill)
+        ldraw.text((tx, ty), draw_ch, font=ss_font, fill=rgba_fill)
 
     down = layer.resize((bw + pad * 2, bh + pad * 2), resample=Image.Resampling.LANCZOS)
     px0 = max(0, x0 - pad)
@@ -1220,13 +1828,13 @@ def _resolve_char_intervals_from_centers(
     centers: list[float],
     ref_thickness: float,
 ) -> list[tuple[int, int]]:
-    """Carve exact non-overlapping [sa, sb] intervals around CTC character centers
-    even when two adjacent characters touch slightly in ``ink_mask``."""
-    axis_sum = ink_mask.sum(axis=1 if orientation == "vertical" else 0)
-    length = int(axis_sum.shape[0])
+    """Carve exact non-overlapping [sa, sb] intervals around character centers at ink valleys."""
+    raw_axis = ink_mask.sum(axis=1 if orientation == "vertical" else 0).astype(np.float32)
+    length = int(raw_axis.shape[0])
+    axis_sum = cv2.GaussianBlur(raw_axis[None, :], (1, 5), 1.0)[0] if length >= 5 else raw_axis
     n = len(centers)
     half = max(5.0, ref_thickness * 0.52)
-    win = max(2, int(round(ref_thickness * 0.20)))
+    win = max(2, int(round(ref_thickness * 0.22)))
     bounds: list[tuple[int, int]] = []
     for i, c in enumerate(centers):
         if i == 0:
@@ -1259,14 +1867,10 @@ def _redraw_changed_glyphs(
     converter: OpenCC | None,
     char_spans: tuple[tuple[int, int], ...] | None = None,
     char_page_xs: tuple[float, ...] | None = None,
+    char_page_ys: tuple[float, ...] | None = None,
     page_has_traditional: bool = False,
 ) -> tuple[int, int, int]:
     """Erase and redraw ONLY changed Traditional->Simplified characters.
-
-    Also inspects characters where PP-OCRv3 directly emitted a Simplified token
-    (e.g. ``這->这``, ``個->个``, ``沒->没``, ``點->点``, ``車->车``) and verifies
-    against the actual glyph pixels on the page whether the drawn glyph is
-    Traditional and still needs replacement.
 
     Returns ``(candidate_chars, edited_chars, skipped_chars)``.
     """
@@ -1277,7 +1881,6 @@ def _redraw_changed_glyphs(
         if sc != tc and _is_cjk(sc) and _is_cjk(tc)
     }
     direct_changed = sorted(direct_changed_set)
-    # Check if any character in the line even *could* have a Traditional glyph on screen
     has_potential_hidden_trad = converter is not None and any(
         idx not in direct_changed_set and bool(_traditional_candidates_for_simp(tc))
         for idx, tc in enumerate(target_text)
@@ -1285,7 +1888,13 @@ def _redraw_changed_glyphs(
     if not direct_changed and not has_potential_hidden_trad:
         return 0, 0, 0
 
-    bx0, by0, bx1, by1 = _poly_bounds(polygon, w, h, pad=4)
+    pad_box = 2 if orientation == "vertical" else 4
+    bx0, by0, bx1, by1 = _poly_bounds(polygon, w, h, pad=pad_box)
+    if orientation == "horizontal":
+        if bx0 <= 4:
+            bx0 = 0
+        if w - bx1 <= 4:
+            bx1 = w
     if bx1 - bx0 < 7 or by1 - by0 < 9:
         return len(direct_changed), 0, len(direct_changed)
 
@@ -1294,7 +1903,9 @@ def _redraw_changed_glyphs(
         return len(direct_changed), 0, len(direct_changed)
 
     crop = arr[by0:by1, bx0:bx1].copy()
-    ink_mask = _extract_clean_ink_mask(crop, background)
+    sigma = _estimate_noise_sigma(crop)
+    raw_ink = _extract_clean_ink_mask(crop, background)
+    ink_mask, _ = _isolate_vertical_column_ink(raw_ink) if orientation == "vertical" else (raw_ink, np.zeros_like(raw_ink))
     ys, xs = np.where(ink_mask > 0)
     if ys.size < 4:
         return len(direct_changed), 0, len(direct_changed)
@@ -1304,14 +1915,15 @@ def _redraw_changed_glyphs(
     tight_w = max(8, tx1 - tx0)
     tight_h = max(8, ty1 - ty0)
     minor_px = float(tight_w if orientation == "vertical" else tight_h)
-    ref_thickness = max(10.0, min(max(line_thickness * 0.88, minor_px), minor_px * 1.12))
+    ref_thickness = max(10.0, min(max(line_thickness * 0.85, minor_px), minor_px * 1.12))
 
     spans = _project_char_spans(ink_mask, orientation, ref_thickness)
-    ink_color, font_path, stroke_w = _sample_ink_style(
+    ink_color, font_path, stroke_w, outline_color, outline_w = _sample_ink_style(
         crop, ink_mask, background, fonts, spans=spans, orientation=orientation
     )
     ch_len = by1 - by0 if orientation == "vertical" else bx1 - bx0
     base_origin = by0 if orientation == "vertical" else bx0
+    char_page_pos = char_page_ys if orientation == "vertical" else char_page_xs
 
     # Map each recognized character index -> local (sa, sb) interval inside ink_mask
     char_local_spans: list[tuple[int, int]] | None = None
@@ -1326,31 +1938,48 @@ def _redraw_changed_glyphs(
             matched_span_indices = _align_char_xs_to_span_indices(
                 centers_q, [(float(sa), float(sb)) for sa, sb in spans]
             )
-    elif orientation == "horizontal" and char_page_xs is not None and len(char_page_xs) == len(target_text):
-        local_xs = tuple(max(0.0, min(float(ch_len), px - float(bx0))) for px in char_page_xs)
+    elif char_page_pos is not None and len(char_page_pos) == len(target_text):
+        local_pos = tuple(max(0.0, min(float(ch_len), ppos - float(base_origin))) for ppos in char_page_pos)
         if len(spans) >= len(target_text):
             ref_ranges = [(float(sa), float(sb)) for sa, sb in spans]
-            matched_span_indices = _align_char_xs_to_span_indices(local_xs, ref_ranges)
+            matched_span_indices = _align_char_xs_to_span_indices(local_pos, ref_ranges)
             if matched_span_indices is not None:
                 char_local_spans = [spans[k] for k in matched_span_indices]
         if char_local_spans is None:
             char_local_spans = _resolve_char_intervals_from_centers(
-                ink_mask, orientation, list(local_xs), ref_thickness
+                ink_mask, orientation, list(local_pos), ref_thickness
             )
     elif len(spans) == len(target_text):
         char_local_spans = list(spans)
         matched_span_indices = tuple(range(len(spans)))
     elif len(target_text) == 1 and len(spans) <= 2:
         char_local_spans = [(spans[0][0], spans[-1][1])] if spans else [(0, ch_len)]
+    elif len(target_text) >= 2 and spans:
+        # Uniform-pitch valley fallback when vertical/horizontal span count differs only slightly
+        # (e.g. a split radical or attached punctuation mark when CTC positions were unavailable).
+        active_start = spans[0][0]
+        active_end = spans[-1][1]
+        active_span = active_end - active_start
+        n_t = len(target_text)
+        if ref_thickness * 0.65 * n_t <= active_span <= ref_thickness * 1.48 * n_t:
+            est_centers = [active_start + (active_span * (i + 0.5) / n_t) for i in range(n_t)]
+            if len(spans) >= n_t:
+                matched_span_indices = _align_char_xs_to_span_indices(
+                    tuple(est_centers), [(float(sa), float(sb)) for sa, sb in spans]
+                )
+                if matched_span_indices is not None:
+                    char_local_spans = [spans[k] for k in matched_span_indices]
+            if char_local_spans is None:
+                char_local_spans = _resolve_char_intervals_from_centers(
+                    ink_mask, orientation, est_centers, ref_thickness
+                )
 
-    # Build list of (local_sa, local_sb, replacement_char) tasks
     tasks: list[tuple[int, int, str]] = []
     if char_local_spans is not None and len(char_local_spans) == len(target_text):
         for idx in direct_changed:
             sa, sb = char_local_spans[idx]
             tasks.append((sa, sb, target_text[idx]))
 
-        # Pixel-level recovery for Traditional glyphs that PP-OCRv3 auto-mapped to Simplified
         if has_potential_hidden_trad:
             tmpl_font = str(font_path)
             line_has_trad = bool(direct_changed) or page_has_traditional
@@ -1367,11 +1996,17 @@ def _redraw_changed_glyphs(
                 sub_m = ink_mask[sa:sb, :] if orientation == "vertical" else ink_mask[:, sa:sb]
                 sim_simp = _mask_similarity_to_char(sub_m, tmpl_font, tc)
                 sim_trad = max(_mask_similarity_to_char(sub_m, tmpl_font, tr) for tr in trad_cands)
+                rad_margin = max(_radical_trad_margin(sub_m, tmpl_font, tr, tc) for tr in trad_cands)
                 diff = sim_trad - sim_simp
-                if sim_trad >= 0.72 and diff >= 0.045:
+                is_strict_simp_only = tc not in _TRAD_VALID_SIMP_GLYPHS
+                if (sim_trad >= 0.72 and diff >= 0.045) or (sim_trad >= 0.68 and rad_margin >= 0.065):
                     tasks.append((sa, sb, tc))
                     line_has_trad = True
-                elif sim_trad >= 0.68 and diff >= 0.020:
+                elif (sim_trad >= 0.67 and diff >= 0.018) or (sim_trad >= 0.64 and rad_margin >= 0.035):
+                    pending_soft.append((sa, sb, tc))
+                elif is_strict_simp_only and sim_trad >= 0.56 and rad_margin >= -0.012:
+                    # Unambiguous Simplified-only token (e.g. 谢/话/来/爱) emitted by PP-OCRv3
+                    # inside a confirmed Traditional line/page.
                     pending_soft.append((sa, sb, tc))
             if line_has_trad and pending_soft:
                 tasks.extend(pending_soft)
@@ -1422,12 +2057,17 @@ def _redraw_changed_glyphs(
         return len(direct_changed), 0, len(direct_changed)
 
     skipped = 0
-    pad = 4
+    pad = 5 + outline_w
     xa, ya = max(0, bx0 - pad), max(0, by0 - pad)
     xb, yb = min(w, bx1 + pad), min(h, by1 + pad)
     ctx = arr[ya:yb, xa:xb].copy()
-    union_dilated = np.zeros(ctx.shape[:2], dtype=np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    union_erase = np.zeros(ctx.shape[:2], dtype=np.uint8)
+    target_raw_union = np.zeros_like(ink_mask)
+
+    # MIT font-size-proportional elliptical dilation radius
+    dil_diam = max(3, min(9, (int(round(minor_px * 0.16)) // 2) * 2 + 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_diam, dil_diam))
+    dil_iters = 2 if outline_w > 0 else 1
     draw_ops: list[tuple[tuple[int, int, int, int], str, float]] = []
 
     for sa, sb, repl_ch in tasks:
@@ -1456,9 +2096,10 @@ def _redraw_changed_glyphs(
             cbox = (bx0 + sa, min(ty0, gy0) - 1, bx0 + sb, max(ty1, gy1) + 1)
             char_ink_minor = max(minor_px * 0.92, float(gy1 - gy0))
 
+        target_raw_union = np.maximum(target_raw_union, sub_mask)
         full_sub = np.zeros(ctx.shape[:2], dtype=np.uint8)
         full_sub[by0 - ya : by1 - ya, bx0 - xa : bx1 - xa] = sub_mask
-        dilated = cv2.dilate(full_sub, kernel, iterations=2)
+        dilated = cv2.dilate(full_sub, kernel, iterations=dil_iters)
         if orientation == "vertical":
             lo = max(0, (by0 - ya) + sa - 1)
             hi = min(dilated.shape[0], (by0 - ya) + sb + 1)
@@ -1472,23 +2113,25 @@ def _redraw_changed_glyphs(
         if cv2.countNonZero(dilated) < 4:
             skipped += 1
             continue
-        union_dilated = np.maximum(union_dilated, dilated)
+        union_erase = np.maximum(union_erase, dilated)
         draw_ops.append((cbox, repl_ch, char_ink_minor))
 
     if not draw_ops:
         return total_candidates, 0, skipped
 
-    # Phase 1: Inpaint ALL target glyphs in the line once so subsequent glyph pastes
-    # never overwrite previously drawn replacement characters!
-    inpainted = cv2.inpaint(ctx, union_dilated, inpaintRadius=3.0, flags=cv2.INPAINT_TELEA)
-    alpha = cv2.GaussianBlur(union_dilated.astype(np.float32) / 255.0, (3, 3), 0.75)[..., None]
-    blended = np.clip(inpainted.astype(np.float32) * alpha + ctx.astype(np.float32) * (1.0 - alpha), 0, 255).astype(
-        np.uint8
-    )
-    arr[ya:yb, xa:xb] = blended
-    image.paste(Image.fromarray(blended), (xa, ya))
+    # Build preserved-ink shield: unchanged glyphs + foreign edge ink are NEVER erased
+    # AND are excluded from Laplace boundary interpolation so they cannot bleed!
+    preserved_crop = cv2.bitwise_and(raw_ink, cv2.bitwise_not(target_raw_union))
+    preserved_full = np.zeros(ctx.shape[:2], dtype=np.uint8)
+    preserved_full[by0 - ya : by1 - ya, bx0 - xa : bx1 - xa] = preserved_crop
+    union_erase[preserved_full > 0] = 0
 
-    # Phase 2: Composite all 2x supersampled replacement glyphs onto the clean balloon
+    # Phase 1: Harmonic / variance-gated clean-plate restoration (strict mask-only writeback)
+    restored = _solve_clean_plate(ctx, union_erase, preserved_full, sigma)
+    arr[ya:yb, xa:xb] = restored
+    image.paste(Image.fromarray(restored), (xa, ya))
+
+    # Phase 2: Composite all 2x supersampled replacement glyphs onto the clean plate
     for cbox, repl_ch, char_ink_minor in draw_ops:
         _draw_supersampled_glyph(
             image,
@@ -1499,6 +2142,8 @@ def _redraw_changed_glyphs(
             orientation,
             ink_color,
             stroke_w,
+            outline_color=outline_color,
+            outline_width=outline_w,
         )
     arr[ya:yb, xa:xb] = np.asarray(image.crop((xa, ya, xb, yb)), dtype=np.uint8)
     return total_candidates, len(draw_ops), skipped
@@ -1542,10 +2187,14 @@ def _dedupe_detections(detections: list[Detection]) -> list[Detection]:
 
 
 def _configure_ort_threads(ocr: Any, intra_threads: int) -> None:
-    """Pin ONNX Runtime intra/inter-op threads so container CFS quotas never thrash."""
+    """Pin ONNX Runtime threads & disable busy-wait spinning under container CFS quotas."""
     if _ort is None or intra_threads <= 0:
         return
-    for sub in (getattr(ocr, "text_detector", None), getattr(ocr, "text_cls", None), getattr(ocr, "text_recognizer", None)):
+    for sub in (
+        getattr(ocr, "text_detector", None),
+        getattr(ocr, "text_cls", None),
+        getattr(ocr, "text_recognizer", None),
+    ):
         if sub is None:
             continue
         holder = getattr(sub, "infer", None) or getattr(sub, "session", None)
@@ -1562,11 +2211,64 @@ def _configure_ort_threads(ocr: Any, intra_threads: int) -> None:
         so.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.intra_op_num_threads = intra_threads
         so.inter_op_num_threads = 1
+        try:
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        except Exception:  # pragma: no cover
+            pass
         holder.session = _ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
 
 
+def _configure_detector_for_tile(detector: Any, tw: int, th: int) -> None:
+    """Adapt DBNet resize limit & postprocess thresholds to tile resolution."""
+    post_op = getattr(detector, "postprocess_op", None)
+    if post_op is not None:
+        post_op.thresh = 0.25
+        post_op.box_thresh = 0.33
+        post_op.unclip_ratio = 1.58
+
+    pre_ops = getattr(detector, "preprocess_op", None)
+    if isinstance(pre_ops, list) and pre_ops:
+        resize_op = pre_ops[0]
+        if hasattr(resize_op, "limit_side_len") and getattr(resize_op, "limit_type", "") == "min":
+            short_side = min(tw, th)
+            long_side = max(tw, th)
+            # Gently upsample 800..1150px manga pages so 14..18px vertical glyphs
+            # resolve cleanly in DBNet while capping tensor area <= 1.55M pixels.
+            if 760 <= short_side <= 1150 and long_side <= 1850:
+                max_scale = math.sqrt(1_550_000.0 / float(max(1, tw * th)))
+                target_short = int(round(min(992.0, short_side * min(1.09, max_scale)) / 32.0) * 32)
+                resize_op.limit_side_len = max(736, target_short)
+            else:
+                resize_op.limit_side_len = 736
+
+
+def _prepare_small_or_inverted_rec_crop(crop_bgr: np.ndarray) -> tuple[np.ndarray | None, float]:
+    """Build an optional contrast-normalized / 2x-cubic-upsampled crop for difficult lines."""
+    ch, cw = crop_bgr.shape[:2]
+    if ch < 6 or cw < 6:
+        return None, 1.0
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    p10, p50, p90 = np.percentile(gray, [10, 50, 90])
+    # Light/white lettering on darker or mid-tone background (MIT inversion + contrast stretch)
+    is_inverted = (p90 - p50) > (p50 - p10) * 1.35 and (p90 - p50) >= 34.0 and p50 < 210.0
+    work = crop_bgr
+    if is_inverted:
+        denom = max(35.0, float(p90 - p50) * 1.15)
+        norm_inv = np.clip(255.0 - np.maximum(0.0, gray.astype(np.float32) - float(p50)) * (235.0 / denom), 0, 255).astype(
+            np.uint8
+        )
+        work = cv2.cvtColor(norm_inv, cv2.COLOR_GRAY2BGR)
+    if ch < 36:
+        work = cv2.resize(work, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        return work, 2.0
+    if is_inverted:
+        return work, 1.0
+    return None, 1.0
+
+
 class TranslationPipeline:
-    """Thread-safe fast pipeline with dual-crop OCR and span-exact glyph inpainting."""
+    """Thread-safe v4 fusion pipeline with vertical isolation and Laplace clean-plate inpainting."""
 
     def __init__(
         self,
@@ -1633,39 +2335,63 @@ class TranslationPipeline:
         return self._ocr
 
     def _detect_tile_locked(self, ocr: Any, tile_rgb: np.ndarray) -> list[Detection]:
-        """Run detection + dual-crop horizontal & upright vertical recognition on one tile."""
+        """Run adaptive detection, vertical de-overlap, and multi-variant recognition on one tile."""
         detector = getattr(ocr, "text_detector", None)
         recognizer = getattr(ocr, "text_recognizer", None)
         cropper = getattr(ocr, "get_crop_img_list", None)
         sorter = getattr(ocr, "sorted_boxes", None)
         if not (callable(detector) and callable(recognizer) and callable(cropper)):
             try:
-                raw_res = ocr(tile_rgb, box_thresh=0.36, unclip_ratio=1.65, text_score=0.35)
+                raw_res = ocr(tile_rgb, box_thresh=0.33, unclip_ratio=1.58, text_score=0.35)
             except TypeError:
                 raw_res = ocr(tile_rgb)
             if isinstance(raw_res, tuple) and len(raw_res) >= 1:
                 return _coerce_detections(raw_res[0])
             return _coerce_detections(raw_res)
 
-        post_op = getattr(detector, "postprocess_op", None)
-        if post_op is not None:
-            post_op.box_thresh = 0.36
-            post_op.unclip_ratio = 1.65
-        tile_bgr = cv2.cvtColor(tile_rgb, cv2.COLOR_RGB2BGR)
-        dt_boxes, _ = detector(tile_bgr)
+        th, tw = tile_rgb.shape[:2]
+        # MIT small-image border padding: avoid stretching large title glyphs on tiny cuts
+        pad_b, pad_r = (max(0, 400 - th), max(0, 400 - tw)) if min(tw, th) < 400 else (0, 0)
+        det_rgb = (
+            cv2.copyMakeBorder(tile_rgb, 0, pad_b, 0, pad_r, cv2.BORDER_REPLICATE)
+            if (pad_b > 0 or pad_r > 0)
+            else tile_rgb
+        )
+        _configure_detector_for_tile(detector, det_rgb.shape[1], det_rgb.shape[0])
+
+        det_bgr = cv2.cvtColor(det_rgb, cv2.COLOR_RGB2BGR)
+        dt_boxes, _ = detector(det_bgr)
         if dt_boxes is None or len(dt_boxes) < 1:
             return []
+        if pad_b > 0 or pad_r > 0:
+            clamped_boxes = []
+            for box in dt_boxes:
+                b_arr = np.asarray(box, dtype=np.float32).copy()
+                if float(b_arr[:, 0].min()) >= tw - 2 or float(b_arr[:, 1].min()) >= th - 2:
+                    continue
+                b_arr[:, 0] = np.clip(b_arr[:, 0], 0, tw)
+                b_arr[:, 1] = np.clip(b_arr[:, 1], 0, th)
+                clamped_boxes.append(b_arr)
+            if not clamped_boxes:
+                return []
+            dt_boxes = np.asarray(clamped_boxes, dtype=np.float32)
+
         if callable(sorter):
-            dt_boxes = sorter(dt_boxes)
+            dt_boxes = sorter(np.asarray(dt_boxes, dtype=np.float32))
+        dt_boxes = _split_and_trim_vertical_boxes(tile_rgb, dt_boxes)
+        if len(dt_boxes) == 0:
+            return []
+
+        tile_bgr = cv2.cvtColor(tile_rgb, cv2.COLOR_RGB2BGR)
         default_crops = cropper(tile_bgr, dt_boxes)
         angle_cls = getattr(ocr, "text_cls", None)
         if getattr(ocr, "use_angle_cls", False) and callable(angle_cls):
             default_crops, _, _ = angle_cls(default_crops)
 
-        th, tw = tile_rgb.shape[:2]
         # Keep default_crops at indices 0..len(dt_boxes)-1 so base indices never shift
         rec_inputs: list[np.ndarray] = list(default_crops)
-        horiz_pad_map: dict[int, tuple[int, int]] = {}
+        horiz_pad_map: dict[int, tuple[int, int, float]] = {}
+        horiz_enh_map: dict[int, tuple[int, int, float]] = {}
         vertical_alt_map: dict[int, tuple[int, list[tuple[float, float]], list[tuple[int, int]]]] = {}
 
         for idx, box in enumerate(dt_boxes):
@@ -1675,17 +2401,25 @@ class TranslationPipeline:
             orient = _orientation(poly)
             bx0, by0, bx1, by1 = _poly_bounds(poly, tw, th, pad=0)
             bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
-            if orient == "horizontal" and bh <= max(84, int(min(tw, th) * 0.14)):
+            if orient == "horizontal" and bh <= max(92, int(min(tw, th) * 0.16)):
                 px = max(7, int(round(bh * 0.25)))
                 py = max(3, int(round(bh * 0.12)))
                 ex0, ey0 = max(0, bx0 - px), max(0, by0 - py)
                 ex1, ey1 = min(tw, bx1 + px), min(th, by1 + py)
+                pad_crop = tile_bgr[ey0:ey1, ex0:ex1]
                 if (ex1 - ex0) > bw + 2:
-                    horiz_pad_map[idx] = (len(rec_inputs), ex0)
-                    rec_inputs.append(tile_bgr[ey0:ey1, ex0:ex1])
+                    horiz_pad_map[idx] = (len(rec_inputs), ex0, 1.0)
+                    rec_inputs.append(pad_crop)
+                enh_crop, enh_scale = _prepare_small_or_inverted_rec_crop(pad_crop)
+                if enh_crop is not None:
+                    horiz_enh_map[idx] = (len(rec_inputs), ex0, enh_scale)
+                    rec_inputs.append(enh_crop)
             if orient == "vertical" or (bh >= bw * 0.88 and bw <= 110):
-                vx0, vy0 = max(0, bx0 - 3), max(0, by0 - max(4, int(round(bw * 0.16))))
-                vx1, vy1 = min(tw, bx1 + 3), min(th, by1 + max(4, int(round(bw * 0.16))))
+                # Do not expand X outward beyond trimmed vertical boundaries!
+                vy0 = max(0, by0 - max(4, int(round(bw * 0.16))))
+                vy1 = min(th, by1 + max(4, int(round(bw * 0.16))))
+                vx0 = max(0, bx0 - 1)
+                vx1 = min(tw, bx1 + 1)
                 reassembled = _reassemble_vertical_crop_upright(tile_rgb[vy0:vy1, vx0:vx1], page_y0=vy0)
                 if reassembled is not None:
                     strip_rgb, tile_x_ranges, page_y_spans = reassembled
@@ -1712,24 +2446,27 @@ class TranslationPipeline:
                 if orient == "horizontal" and base_xs and len(base_xs) == len(base_txt)
                 else None
             )
+            best_page_ys: tuple[float, ...] | None = None
 
-            pad_info = horiz_pad_map.get(idx)
-            if pad_info is not None:
-                pad_pos, ex0 = pad_info
-                if pad_pos < len(rec_res):
-                    pad_raw, pad_sc, pad_raw_xs = rec_res[pad_pos]
-                    pad_txt, pad_xs = _strip_text_and_xs(pad_raw, pad_raw_xs, is_vertical=False)
-                    base_cjk = sum(_is_cjk(c) for c in best_txt)
-                    pad_cjk = sum(_is_cjk(c) for c in pad_txt)
-                    if (pad_cjk > base_cjk and pad_sc >= max(0.46, best_sc - 0.08)) or (
-                        pad_cjk == base_cjk and pad_cjk >= 1 and pad_sc > best_sc + 0.01
-                    ):
-                        best_txt, best_sc = pad_txt, pad_sc
-                        best_page_xs = (
-                            tuple(float(ex0) + x for x in pad_xs)
-                            if pad_xs and len(pad_xs) == len(pad_txt)
-                            else None
-                        )
+            for cand_info in (horiz_pad_map.get(idx), horiz_enh_map.get(idx)):
+                if cand_info is None:
+                    continue
+                c_pos, ex0, c_scale = cand_info
+                if c_pos >= len(rec_res):
+                    continue
+                c_raw, c_sc, c_raw_xs = rec_res[c_pos]
+                c_txt, c_xs = _strip_text_and_xs(c_raw, c_raw_xs, is_vertical=False)
+                base_cjk = sum(_is_cjk(c) for c in best_txt)
+                cand_cjk = sum(_is_cjk(c) for c in c_txt)
+                if (cand_cjk > base_cjk and c_sc >= max(0.46, best_sc - 0.08)) or (
+                    cand_cjk == base_cjk and cand_cjk >= 1 and c_sc > best_sc + 0.01
+                ):
+                    best_txt, best_sc = c_txt, c_sc
+                    best_page_xs = (
+                        tuple(float(ex0) + (x / c_scale) for x in c_xs)
+                        if c_xs and len(c_xs) == len(c_txt)
+                        else None
+                    )
 
             alt_info = vertical_alt_map.get(idx)
             if alt_info is not None:
@@ -1747,19 +2484,26 @@ class TranslationPipeline:
                     if use_upright:
                         best_txt, best_sc = alt_txt, alt_sc
                         best_spans = _align_char_xs_to_spans(alt_xs, tile_x_ranges, page_y_spans)
+                        best_page_ys = (
+                            _map_strip_xs_to_page_ys(alt_xs, tile_x_ranges, page_y_spans)
+                            if alt_xs and len(alt_xs) == len(alt_txt)
+                            else None
+                        )
                         best_page_xs = None
 
             if best_txt and math.isfinite(best_sc) and best_sc >= 0.34:
-                detections.append(Detection(poly, best_txt, best_sc, best_spans, best_page_xs))
+                detections.append(Detection(poly, best_txt, best_sc, best_spans, best_page_xs, best_page_ys))
         return detections
 
     def _detect(self, arr: np.ndarray) -> list[Detection]:
         ocr = self._get_ocr()
         h, w = arr.shape[:2]
         slices: list[tuple[int, np.ndarray]] = []
-        if h > 1800 and h > w * 1.65:
-            tile_h = 1360
-            step = 1120
+        # Aspect-preserving long-strip slicing (Saber image_rearrange principle)
+        if h > 1750 and h > w * 1.62:
+            tile_h = min(1360, max(960, int(round(w * 1.65))))
+            overlap = 240
+            step = max(480, tile_h - overlap)
             y = 0
             while y < h:
                 y_end = min(h, y + tile_h)
@@ -1780,14 +2524,22 @@ class TranslationPipeline:
                     collected.extend(dets)
                 else:
                     iy_off = int(round(y_off))
+                    fy_off = float(y_off)
                     for d in dets:
-                        shifted = tuple((px, py + float(y_off)) for px, py in d.polygon)
+                        shifted = tuple((px, py + fy_off) for px, py in d.polygon)
                         shifted_spans = (
                             tuple((sa + iy_off, sb + iy_off) for sa, sb in d.char_spans)
                             if d.char_spans is not None and _orientation(d.polygon) == "vertical"
                             else d.char_spans
                         )
-                        collected.append(Detection(shifted, d.text, d.score, shifted_spans, d.char_page_xs))
+                        shifted_ys = (
+                            tuple(py + fy_off for py in d.char_page_ys)
+                            if d.char_page_ys is not None
+                            else None
+                        )
+                        collected.append(
+                            Detection(shifted, d.text, d.score, shifted_spans, d.char_page_xs, shifted_ys)
+                        )
             return _dedupe_detections(collected) if len(slices) > 1 else collected
 
         if self._ocr_serial:
@@ -1829,7 +2581,7 @@ class TranslationPipeline:
         stats.detections = len(detections)
 
         render_start = time.perf_counter()
-        max_line_thickness = max(68.0, min(width, height) * 0.108)
+        max_line_thickness = max(72.0, min(width, height) * 0.115)
         ordered = sorted(detections, key=lambda d: min(point[1] for point in d.polygon))
         page_has_traditional = any(
             _normalise_ocr_text(d.text.strip()) != self._translate(d.text.strip())
@@ -1861,6 +2613,7 @@ class TranslationPipeline:
             if len(source_text) != len(target_text):
                 continue
             stats.eligible_detections += 1
+            same_len = len(source_text) == len(raw)
             cand_cnt, edited, skipped = _redraw_changed_glyphs(
                 image,
                 arr,
@@ -1871,8 +2624,9 @@ class TranslationPipeline:
                 float(line_thickness),
                 self.font_family,
                 self._converter,
-                char_spans=detection.char_spans if len(source_text) == len(raw) else None,
-                char_page_xs=detection.char_page_xs if len(source_text) == len(raw) else None,
+                char_spans=detection.char_spans if same_len else None,
+                char_page_xs=detection.char_page_xs if same_len else None,
+                char_page_ys=detection.char_page_ys if same_len else None,
                 page_has_traditional=page_has_traditional,
             )
             if edited > 0:

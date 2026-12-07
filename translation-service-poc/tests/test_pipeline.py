@@ -161,3 +161,123 @@ def test_vertical_column_and_single_char_bubble_are_redrawn():
         rend_mid = np.asarray(rendered)[spans_all[2][0] : spans_all[3][1], 40:80]
         # Middle unrecognized glyphs ("繼續") still retain dense dark ink rather than being wiped
         assert int((rend_mid.mean(axis=2) < 120).sum()) >= int((orig_mid.mean(axis=2) < 120).sum()) * 0.85
+
+
+def test_v4_vertical_fence_and_multicolumn_deoverlap():
+    import numpy as np
+    from pipeline import _reassemble_vertical_crop_upright, _split_and_trim_vertical_boxes
+
+    font_path = TranslationPipeline().font_path
+    font = ImageFont.truetype(str(font_path), 24)
+    page = Image.new("RGB", (200, 220), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+    # Two tightly spaced vertical columns (30px pitch) plus a vertical balloon wall at x=34
+    draw.line(((34, 16), (34, 196)), fill=(18, 18, 18), width=2)
+    for idx, ch in enumerate("對身體有益"):
+        draw.text((44, 24 + idx * 28), ch, font=font, fill=(20, 20, 20))
+    for idx, ch in enumerate("早上起來看"):
+        draw.text((76, 24 + idx * 28), ch, font=font, fill=(20, 20, 20))
+    arr = np.asarray(page)
+
+    # 1) Merged 2-column box splits cleanly into 2 non-overlapping column polygons
+    merged_box = [np.array([[40.0, 20.0], [104.0, 20.0], [104.0, 170.0], [40.0, 170.0]], dtype=np.float32)]
+    split_boxes = _split_and_trim_vertical_boxes(arr, merged_box)
+    assert len(split_boxes) == 2
+
+    # 2) Overlapping neighbor vertical boxes trim cleanly at the whitespace valley
+    overlapped = [
+        np.array([[36.0, 20.0], [84.0, 20.0], [84.0, 170.0], [36.0, 170.0]], dtype=np.float32),
+        np.array([[68.0, 20.0], [110.0, 20.0], [110.0, 170.0], [68.0, 170.0]], dtype=np.float32),
+    ]
+    trimmed = _split_and_trim_vertical_boxes(arr, overlapped)
+    assert float(trimmed[0][:, 0].max()) <= float(trimmed[1][:, 0].min()) + 2.5
+
+    # 3) Vertical crop contaminated by balloon wall (x=34) & neighbor column bleed (x=76..82)
+    # isolates the 5 core glyphs cleanly without merging touching vertical pairs
+    bleed_crop = arr[18:174, 33:83]
+    reassembled = _reassemble_vertical_crop_upright(bleed_crop, page_y0=18)
+    assert reassembled is not None
+    _, tile_ranges, page_spans = reassembled
+    assert len(tile_ranges) == 5
+    assert len(page_spans) == 5
+
+    # 4) End-to-end redraw with vertical bleed preserves the balloon wall and neighbor column
+    buf = io.BytesIO()
+    page.save(buf, format="PNG")
+    det = Detection(((33.0, 20.0), (82.0, 20.0), (82.0, 170.0), (33.0, 170.0)), "對身體有益", 0.78)
+    out_bytes, stats = StubOCRPipeline(det).process(buf.getvalue())
+    assert stats.edits == 2
+    assert stats.skipped_chars == 0
+    with Image.open(io.BytesIO(out_bytes)) as out_im:
+        out_arr = np.asarray(out_im)
+        # Balloon wall at x=34 and neighbor column at x=76..100 remain intact
+        assert int((out_arr[30:160, 33:36].mean(axis=2) < 120).sum()) >= 80
+        assert int((out_arr[24:164, 76:102].mean(axis=2) < 120).sum()) >= int(
+            (arr[24:164, 76:102].mean(axis=2) < 120).sum()
+        ) * 0.90
+
+
+def test_v4_midtone_white_caption_and_tight_banner_and_repairs():
+    import numpy as np
+
+    font_path = TranslationPipeline().font_path
+    font = ImageFont.truetype(str(font_path), 28)
+
+    # 1) Smooth slate-blue narration band with pure white lettering (1455591 pg=2 style)
+    slate = Image.new("RGB", (420, 140), (156, 163, 186))
+    sdraw = ImageDraw.Draw(slate)
+    sdraw.text((28, 52), "本次計劃依舊失敗告終", font=font, fill=(253, 254, 255))
+    sbuf = io.BytesIO()
+    slate.save(sbuf, format="PNG")
+    sdet = Detection(((20.0, 46.0), (380.0, 46.0), (380.0, 92.0), (20.0, 92.0)), "本次计畫依蕾失敢告煞", 0.76)
+    out_bytes, sstats = StubOCRPipeline(sdet).process(sbuf.getvalue())
+    assert sstats.edits >= 4
+    assert sstats.skipped_chars == 0
+    with Image.open(io.BytesIO(out_bytes)) as rendered:
+        rarr = np.asarray(rendered)
+        # Replacement glyphs remain bright white (>225), not inverted to dark ink
+        assert int((rarr[48:90, 24:376].mean(axis=2) > 225).sum()) >= 180
+
+    # 2) Tight white caption banner sandwiched between dark panels (2px margin)
+    tight = Image.new("RGB", (360, 120), (24, 26, 32))
+    tdraw = ImageDraw.Draw(tight)
+    tdraw.rectangle((0, 42, 359, 80), fill=(252, 252, 252))
+    tdraw.text((30, 45), "活動結束以後", font=font, fill=(20, 20, 20))
+    tbuf = io.BytesIO()
+    tight.save(tbuf, format="PNG")
+    tdet = Detection(((24.0, 43.0), (240.0, 43.0), (240.0, 79.0), (24.0, 79.0)), "活勤喆束以俊", 0.81)
+    _, tstats = StubOCRPipeline(tdet).process(tbuf.getvalue())
+    assert tstats.edits == 3
+    assert tstats.skipped_chars == 0
+
+
+def test_v4_small_padded_tile_keeps_ndarray_boxes_for_rapidocr_sorter():
+    import numpy as np
+
+    class FakeOCR:
+        use_angle_cls = False
+
+        @staticmethod
+        def text_detector(_bgr):
+            boxes = np.array([[[12.0, 18.0], [92.0, 18.0], [92.0, 48.0], [12.0, 48.0]]], dtype=np.float32)
+            return boxes, 0.01
+
+        @staticmethod
+        def sorted_boxes(dt_boxes):
+            # RapidOCR's sorted_boxes accesses dt_boxes.shape[0] directly
+            assert isinstance(dt_boxes, np.ndarray) and dt_boxes.shape[0] >= 1
+            return dt_boxes
+
+        @staticmethod
+        def get_crop_img_list(bgr, dt_boxes):
+            assert isinstance(dt_boxes, np.ndarray)
+            return [bgr[18:48, 12:92] for _ in range(dt_boxes.shape[0])]
+
+        @staticmethod
+        def text_recognizer(img_list):
+            return [("測試", 0.92) for _ in img_list], 0.01
+
+    small_tile = np.full((280, 320, 3), 255, dtype=np.uint8)
+    dets = TranslationPipeline()._detect_tile_locked(FakeOCR(), small_tile)
+    assert len(dets) == 1
+    assert dets[0].text == "測試"
