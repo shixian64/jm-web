@@ -84,6 +84,23 @@ const { Analytics, dayKey, MAX_BYTES } = require('../lib/analytics');
     await tiny.flush();
     assert(fs.statSync(tiny.file).size <= tiny.maxBytes);
     assert(MAX_BYTES === 8388608);
+
+    // 生产规模回归：30 天内 4500 条常规标题的日漫画记录不得被固定 2KiB 虚高估算误判为满容。
+    const realistic = create('realistic');
+    for (let d = 0; d < 25; d++) {
+      now += 86400000;
+      for (let c = 1; c <= 180; c++) {
+        assert.strictEqual(realistic.record({
+          visitorId: `v-${c % 35}`,
+          kind: 'comic',
+          comic: { aid: String(100000 + c), title: `测试漫画标题第 ${c} 话 汉化版` },
+        }), true);
+      }
+    }
+    assert.strictEqual(realistic.summary(30).limited, false, '4500 条常规日漫画记录远未接近 8MiB，不得误报满容');
+    const realisticRawBytes = Buffer.byteLength(realistic.serialize());
+    assert(realisticRawBytes <= realistic.budget, `预估上界 (${realistic.budget}) 必须覆盖真实字节 (${realisticRawBytes})`);
+    assert(realistic.budget < MAX_BYTES * 0.2, `4500 条记录预算应低于上限 20%，实际 ${realistic.budget}`);
     const merge = create('merge');
     merge.record({ visitorId: 'a', kind: 'comic', comic: { aid: '1', title: '' } });
     merge.record({ visitorId: 'b', uid: 'same', kind: 'comic', comic: { aid: '1', title: '' } });
