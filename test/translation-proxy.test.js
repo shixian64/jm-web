@@ -606,6 +606,59 @@ async function main() {
       assert.strictEqual(service.capture.gets.length, beforeGets);
     }
 
+    // handleCache: 零上传 SHA-256 探测支持 404 miss、202 in-flight、204 unchanged 与 200 immutable + seam_rects。
+    {
+      const proxy = makeProxy(port);
+      const validSha = 'c'.repeat(64);
+      const resultKey = 'd'.repeat(64);
+
+      await assert.rejects(
+        () => proxy.handleCache({ res: mockRes(), u: new URL('http://local/api/translation/cache?sourceSha256=bad') }),
+        (err) => err instanceof ApiError && err.status === 400,
+      );
+
+      service.capture.onGet = (url, res) => {
+        if (url.startsWith('/v1/cache/')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'miss' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'image/webp' });
+        res.end(WEBP);
+      };
+      const missRes = mockRes();
+      await proxy.handleCache({
+        res: missRes,
+        u: new URL(`http://local/api/translation/cache?sourceSha256=${validSha}&v=v6`),
+      });
+      assert.strictEqual(missRes.status, 404);
+      assert.strictEqual(missRes.headers['Cache-Control'], 'no-store');
+
+      service.capture.onGet = (url, res) => {
+        if (url.startsWith('/v1/cache/')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            status: 'ready',
+            cacheHit: true,
+            imageUrl: `/v1/results/${resultKey}.webp`,
+            stats: { edits: 2, seam_rects: [[76, 68, 324, 116]] },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'image/webp' });
+        res.end(WEBP);
+      };
+      const hitRes = mockRes();
+      await proxy.handleCache({
+        res: hitRes,
+        u: new URL(`http://local/api/translation/cache?sourceSha256=${validSha}&seamSplitY=96&skipUnchanged=1&v=v6`),
+      });
+      assert.strictEqual(hitRes.status, 200);
+      assert.strictEqual(hitRes.headers['Cache-Control'], 'private, max-age=86400, immutable');
+      assert.strictEqual(hitRes.headers['X-Translation-Seam-Rects'], '76,68,324,116');
+      assert.deepStrictEqual(hitRes.body, WEBP);
+    }
+
     console.log('translation proxy admission/deadline/safety all pass');
   } finally {
     await service.close();

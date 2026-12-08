@@ -176,6 +176,67 @@ export function recommendedDecodeConcurrency({ deviceMemory, memoryOptimized = f
   return 3;
 }
 
+const TRANSLATION_CACHE_TAG = 'v6';
+
+export async function blobSha256Hex(blob) {
+  if (!(blob instanceof Blob) || !blob.size || typeof blob.arrayBuffer !== 'function') return '';
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== 'function') return '';
+  try {
+    const buffer = await blob.arrayBuffer();
+    const digest = await subtle.digest('SHA-256', buffer);
+    const bytes = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex.length === 64 ? hex : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+export function parseSeamRectsHeader(headerValue, maxWidth, maxHeight) {
+  const raw = String(headerValue || '').trim();
+  const w = Math.max(0, Math.trunc(Number(maxWidth) || 0));
+  const h = Math.max(0, Math.trunc(Number(maxHeight) || 0));
+  if (!raw || !w || !h) return [];
+  const rects = [];
+  for (const part of raw.split(';')) {
+    const nums = part.split(',').map((s) => Number.parseInt(s.trim(), 10));
+    if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) continue;
+    const x0 = Math.max(0, Math.min(w, nums[0]));
+    const y0 = Math.max(0, Math.min(h, nums[1]));
+    const x1 = Math.max(0, Math.min(w, nums[2]));
+    const y1 = Math.max(0, Math.min(h, nums[3]));
+    if (x1 > x0 && y1 > y0) rects.push({ x0, y0, x1, y1 });
+  }
+  return rects;
+}
+
+export function seamBandHasInkContrast(rgba, width, rows) {
+  const w = Math.trunc(Number(width) || 0);
+  const r = Math.trunc(Number(rows) || 0);
+  if (!rgba || w < 16 || r < 2 || rgba.length < w * r * 4) return false;
+  let globalMin = 255;
+  let globalMax = 0;
+  let activeCols = 0;
+  for (let x = 2; x < w - 2; x += 2) {
+    let colMin = 255;
+    let colMax = 0;
+    for (let y = 0; y < r; y++) {
+      const off = (y * w + x) * 4;
+      const lum = (rgba[off] * 77 + rgba[off + 1] * 150 + rgba[off + 2] * 29) >> 8;
+      if (lum < colMin) colMin = lum;
+      if (lum > colMax) colMax = lum;
+    }
+    if (colMin < globalMin) globalMin = colMin;
+    if (colMax > globalMax) globalMax = colMax;
+    if (colMax - colMin >= 24) activeCols++;
+  }
+  return (globalMax - globalMin) >= 28 && activeCols >= 4;
+}
+
 export function normalizeChapterImages(value) {
   if (!Array.isArray(value)) return [];
   const images = [];
@@ -345,6 +406,13 @@ export function mountReader(root, photoId, query, options = {}) {
   const decodeQueue = new Map(); // idx -> 进行中的解码 Promise（并发去重 + 复用）
   const retiredObjectUrls = new Set();
   const warmedTranslationPages = new Set();
+  const decodedBaseBlobs = new Map();
+  const activeTranslatedBlobs = new Map();
+  const translatedReadyPages = new Set();
+  const completedSeams = new Set();
+  const pendingTranslationTasks = new Map();
+  const MAX_TRANSLATION_CONCURRENCY = 2;
+  let activeTranslations = 0;
   let compareHoldTimer = null;
   let compareHeldTriggered = false;
   let imageController = new AbortController();
@@ -1081,6 +1149,11 @@ export function mountReader(root, photoId, query, options = {}) {
     hint.classList.remove('show');
     decodeQueue.clear();
     warmedTranslationPages.clear();
+    pendingTranslationTasks.clear();
+    decodedBaseBlobs.clear();
+    activeTranslatedBlobs.clear();
+    translatedReadyPages.clear();
+    completedSeams.clear();
     for (const d of state.decoded.values()) {
       URL.revokeObjectURL(d.url);
       if (d.origUrl && d.origUrl !== d.url) URL.revokeObjectURL(d.origUrl);
@@ -1209,6 +1282,11 @@ export function mountReader(root, photoId, query, options = {}) {
           state.translationAvailable = available;
           refreshCompareButton();
           settingsUI.refresh();
+          if (available && setting.readTranslationEnabled === true) {
+            for (const [k, baseBlob] of decodedBaseBlobs) {
+              enqueuePageTranslation(k, baseBlob, imageGeneration, imageSourceVersion, imageController.signal);
+            }
+          }
         }
       });
     }
@@ -1346,9 +1424,15 @@ export function mountReader(root, photoId, query, options = {}) {
         }
       });
     } else {
-      // 分流变更后 URL/解扰参数可能改变，原始响应绝不能跨线路复用。
+      // 分流变更或翻译开关切换后，重置后台翻译与接缝状态。
       imageSourceVersion++;
       warmedTranslationPages.clear();
+      pendingTranslationTasks.clear();
+      decodedBaseBlobs.clear();
+      activeTranslatedBlobs.clear();
+      translatedReadyPages.clear();
+      completedSeams.clear();
+      pages.querySelectorAll('.slot[data-translating]').forEach((s) => { delete s.dataset.translating; });
       clearRawCache();
     }
   }
@@ -1473,12 +1557,50 @@ export function mountReader(root, photoId, query, options = {}) {
     return blob;
   }
 
+  function setSlotTranslating(idx, active) {
+    const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    if (!slot) return;
+    if (active) slot.dataset.translating = '1';
+    else delete slot.dataset.translating;
+  }
+
+  function applyTranslatedBlob(idx, webpBlob, generation, sourceVersion) {
+    if (!(webpBlob instanceof Blob) || !webpBlob.size || state.destroyed || signal.aborted
+        || generation !== imageGeneration || sourceVersion !== imageSourceVersion
+        || setting.readTranslationEnabled !== true) return false;
+    const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+    if (idx < state.cur - radius - 1 || idx > state.cur + radius + 1) return false;
+    const prevRec = state.decoded.get(idx);
+    if (!prevRec || prevRec.generation !== generation || prevRec.sourceVersion !== sourceVersion) return false;
+    const preservedOrigUrl = prevRec.origUrl || prevRec.url;
+    const url = URL.createObjectURL(webpBlob);
+    const rec = readerDecodedRecord({ url, generation, sourceVersion, dims: state.dims.get(idx) });
+    if (preservedOrigUrl) rec.origUrl = preservedOrigUrl;
+    if (prevRec.url && prevRec.url !== preservedOrigUrl) {
+      retireSingleUrl(prevRec.url);
+    }
+    activeTranslatedBlobs.set(idx, webpBlob);
+    state.decoded.set(idx, rec);
+    if (state.mode === 'scroll' || state.cur === idx) mountSlot(idx);
+    return true;
+  }
+
+  function markPageTranslationSettled(idx, generation, sourceVersion, imageSignal) {
+    setSlotTranslating(idx, false);
+    if (state.destroyed || signal.aborted || imageSignal?.aborted
+        || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
+    translatedReadyPages.add(idx);
+    maybeScheduleNeighborSeams(idx, generation, sourceVersion, imageSignal);
+  }
+
   /**
-   * 当前页翻译采用“短等待、失败回退”策略：译图在首次挂载前返回，避免
-   * 用户先看到原图又被迟到的译图替换。邻页由同一个解码/翻译 Promise 预取。
+   * 解扰原图 0ms 立即挂载上屏，翻译在后台视口优先队列中执行并在返回后无感原位热替换。
    */
-  function pollTranslationJob(jobId, idx, generation, sourceVersion, imageSignal, initialDelayMs = 800) {
-    if (!jobId || !/^[0-9a-f]{16,64}$/i.test(String(jobId))) return;
+  function pollTranslationJob(jobId, idx, generation, sourceVersion, imageSignal, initialDelayMs = 800, onResult = null) {
+    if (!jobId || !/^[0-9a-f]{16,64}$/i.test(String(jobId))) {
+      setSlotTranslating(idx, false);
+      return;
+    }
     const deadline = Date.now() + 15000;
     const step = async (delayMs) => {
       await new Promise((resolve) => {
@@ -1487,53 +1609,113 @@ export function mountReader(root, photoId, query, options = {}) {
       });
       if (state.destroyed || signal.aborted || imageSignal.aborted
           || generation !== imageGeneration || sourceVersion !== imageSourceVersion
-          || setting.readTranslationEnabled !== true || Date.now() >= deadline) return;
+          || setting.readTranslationEnabled !== true || Date.now() >= deadline) {
+        setSlotTranslating(idx, false);
+        return;
+      }
       try {
         const res = await fetch(`/api/translation/job?jobId=${encodeURIComponent(jobId)}&skipUnchanged=1`, {
           credentials: 'same-origin',
           headers: { 'X-JMW-Data-Source': selectedDataSource() },
           signal: imageSignal,
         });
-        if (state.destroyed || imageSignal.aborted || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
-        if (res.status === 204) return;
+        if (state.destroyed || imageSignal.aborted || generation !== imageGeneration || sourceVersion !== imageSourceVersion) {
+          setSlotTranslating(idx, false);
+          return;
+        }
+        if (res.status === 204) {
+          if (onResult) onResult(null, '');
+          else markPageTranslationSettled(idx, generation, sourceVersion, imageSignal);
+          return;
+        }
         if (res.status === 202) {
           const info = await res.json().catch(() => null);
           if (Date.now() < deadline) return step(info?.pollAfterMs || 900);
+          setSlotTranslating(idx, false);
           return;
         }
         if (!res.ok) {
           await res.arrayBuffer().catch(() => {});
+          setSlotTranslating(idx, false);
           return;
         }
         const ct = String(res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
         if (ct !== 'image/webp') {
           await res.arrayBuffer().catch(() => {});
+          setSlotTranslating(idx, false);
           return;
         }
+        const seamHeader = res.headers.get('x-translation-seam-rects') || '';
         const webp = await res.blob();
         if (!webp.size || state.destroyed || imageSignal.aborted
             || generation !== imageGeneration || sourceVersion !== imageSourceVersion
-            || setting.readTranslationEnabled !== true) return;
-        const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
-        if (idx < state.cur - radius || idx > state.cur + radius) return;
-        const prevRec = state.decoded.get(idx);
-        const preservedOrigUrl = prevRec ? (prevRec.origUrl || prevRec.url) : '';
-        const url = URL.createObjectURL(webp);
-        const rec = readerDecodedRecord({ url, generation, sourceVersion, dims: state.dims.get(idx) });
-        if (preservedOrigUrl) rec.origUrl = preservedOrigUrl;
-        if (prevRec && prevRec.url && prevRec.url !== preservedOrigUrl) {
-          retireSingleUrl(prevRec.url);
+            || setting.readTranslationEnabled !== true) {
+          setSlotTranslating(idx, false);
+          return;
         }
-        state.decoded.set(idx, rec);
-        if (state.mode === 'scroll' || state.cur === idx) mountSlot(idx);
-      } catch (_) {}
+        if (onResult) {
+          onResult(webp, seamHeader);
+        } else {
+          applyTranslatedBlob(idx, webp, generation, sourceVersion);
+          markPageTranslationSettled(idx, generation, sourceVersion, imageSignal);
+        }
+      } catch (_) {
+        setSlotTranslating(idx, false);
+      }
     };
     void step(initialDelayMs);
   }
 
-  async function translatePageBlob(blob, idx, generation, sourceVersion, imageSignal) {
-    if (!(blob instanceof Blob) || !blob.size) return null;
-    if (state.translationAvailable !== true || setting.readTranslationEnabled !== true) return null;
+  async function requestTranslationWithCacheProbe({
+    blob, idx, generation, sourceVersion, imageSignal, seamSplitY = 0, onAsyncResult = null,
+  }) {
+    if (!(blob instanceof Blob) || !blob.size) return { kind: 'skip' };
+    if (state.translationAvailable !== true || setting.readTranslationEnabled !== true) return { kind: 'skip' };
+    const sha = await blobSha256Hex(blob);
+    assertImageActive(generation, imageSignal);
+
+    if (sha) {
+      const cacheQuery = new URLSearchParams({
+        sourceSha256: sha,
+        targetLang: 'zh-CN',
+        pipeline: 'fast',
+        skipUnchanged: '1',
+        v: TRANSLATION_CACHE_TAG,
+      });
+      if (seamSplitY > 0) cacheQuery.set('seamSplitY', String(seamSplitY));
+      try {
+        const probe = await fetch(`/api/translation/cache?${cacheQuery.toString()}`, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { 'X-JMW-Data-Source': selectedDataSource() },
+          signal: imageSignal,
+        });
+        assertImageActive(generation, imageSignal);
+        if (probe.status === 204) return { kind: 'unchanged' };
+        if (probe.status === 202) {
+          const queued = await probe.json().catch(() => null);
+          if (queued?.jobId) {
+            pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 700, onAsyncResult);
+            return { kind: 'queued' };
+          }
+        } else if (probe.ok) {
+          const ct = String(probe.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+          if (ct === 'image/webp') {
+            const seamRects = probe.headers.get('x-translation-seam-rects') || '';
+            const hitBlob = await probe.blob();
+            assertImageActive(generation, imageSignal);
+            if (hitBlob.size) return { kind: 'ready', blob: hitBlob, seamRects };
+          } else {
+            await probe.arrayBuffer().catch(() => {});
+          }
+        } else if (probe.status !== 404) {
+          await probe.arrayBuffer().catch(() => {});
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || imageSignal.aborted) throw err;
+      }
+    }
+
     const query = new URLSearchParams({
       aid: String(state.aid || ''),
       photoId: String(state.photoId || ''),
@@ -1541,13 +1723,14 @@ export function mountReader(root, photoId, query, options = {}) {
       targetLang: 'zh-CN',
       pipeline: 'fast',
       skipUnchanged: '1',
-      // 2 线程 ORT 下常规页 200~450ms 内即可内联完成；超时未就绪仍走 202 后台热替换。
-      waitMs: idx === state.cur ? '1200' : '1800',
+      waitMs: idx === state.cur ? '1400' : '1800',
     });
-    let response;
+    if (sha) query.set('sourceSha256', sha);
+    if (seamSplitY > 0) query.set('seamSplitY', String(seamSplitY));
     try {
-      response = await fetch(`/api/translation/page?${query.toString()}`, {
+      const response = await fetch(`/api/translation/page?${query.toString()}`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': String(blob.type || 'image/webp').split(';', 1)[0] || 'image/webp',
           'X-JMW-Data-Source': selectedDataSource(),
@@ -1556,31 +1739,252 @@ export function mountReader(root, photoId, query, options = {}) {
         signal: imageSignal,
       });
       assertImageActive(generation, imageSignal);
-      if (response.status === 204) return null;
+      if (response.status === 204) return { kind: 'unchanged' };
       if (response.status === 202) {
         const queued = await response.json().catch(() => null);
         if (queued?.jobId) {
-          pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 800);
+          pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 800, onAsyncResult);
+          return { kind: 'queued' };
         }
-        return null;
+        return { kind: 'skip' };
       }
       if (!response.ok || response.status === 429) {
         await response.arrayBuffer().catch(() => {});
-        return null;
+        return { kind: 'skip' };
       }
       const contentType = String(response.headers.get('content-type') || '')
         .split(';', 1)[0].trim().toLowerCase();
       if (contentType !== 'image/webp') {
         await response.arrayBuffer().catch(() => {});
-        return null;
+        return { kind: 'skip' };
       }
+      const seamRects = response.headers.get('x-translation-seam-rects') || '';
       const translated = await response.blob();
       assertImageActive(generation, imageSignal);
-      return translated.size ? translated : null;
+      return translated.size ? { kind: 'ready', blob: translated, seamRects } : { kind: 'skip' };
     } catch (error) {
       if (error?.name === 'AbortError' || imageSignal.aborted) throw error;
-      // 翻译服务未配置、排队已满或单页失败都回退原图，不影响阅读器。
-      return null;
+      return { kind: 'skip' };
+    }
+  }
+
+  function makeScratchCanvas(w, hgt) {
+    if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, hgt);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = hgt;
+    return c;
+  }
+
+  async function scratchCanvasToWebp(canvas) {
+    if (typeof canvas.convertToBlob === 'function') {
+      return canvas.convertToBlob({ type: 'image/webp', quality: 0.92 });
+    }
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('WebP 编码失败'))), 'image/webp', 0.92);
+    });
+  }
+
+  function maybeScheduleNeighborSeams(idx, generation, sourceVersion, imageSignal) {
+    if (offline || typeof createImageBitmap !== 'function'
+        || state.translationAvailable !== true || setting.readTranslationEnabled !== true) return;
+    for (const topIdx of [idx - 1, idx]) {
+      const botIdx = topIdx + 1;
+      if (topIdx < 0 || botIdx >= state.images.length) continue;
+      if (completedSeams.has(topIdx)) continue;
+      if (!translatedReadyPages.has(topIdx) || !translatedReadyPages.has(botIdx)) continue;
+      const topDims = state.dims.get(topIdx);
+      const botDims = state.dims.get(botIdx);
+      if (!topDims || !botDims || topDims.width !== botDims.width) continue;
+      if (topDims.width < 320 || topDims.width > 1800 || topDims.height < 160 || botDims.height < 160 || topDims.height > 2800) continue;
+      if (!decodedBaseBlobs.has(topIdx) || !decodedBaseBlobs.has(botIdx)) continue;
+      completedSeams.add(topIdx);
+      void healWebtoonSeam(topIdx, generation, sourceVersion, imageSignal);
+    }
+  }
+
+  async function patchPageWithSeamRects(pageIdx, seamBmp, rects, splitY, isTopPage, pageHeight) {
+    const activeBlob = activeTranslatedBlobs.get(pageIdx) || decodedBaseBlobs.get(pageIdx);
+    if (!(activeBlob instanceof Blob)) return null;
+    const relevant = rects.filter((r) => (isTopPage ? r.y0 < splitY : r.y1 > splitY));
+    if (!relevant.length) return null;
+    const pageBmp = await createImageBitmap(activeBlob);
+    try {
+      const canvas = makeScratchCanvas(pageBmp.width, pageBmp.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(pageBmp, 0, 0);
+      for (const r of relevant) {
+        if (isTopPage) {
+          const sy0 = r.y0;
+          const sy1 = Math.min(splitY, r.y1);
+          const sh = sy1 - sy0;
+          if (sh <= 0) continue;
+          const dy0 = (pageHeight - splitY) + sy0;
+          ctx.drawImage(seamBmp, r.x0, sy0, r.x1 - r.x0, sh, r.x0, dy0, r.x1 - r.x0, sh);
+        } else {
+          const sy0 = Math.max(splitY, r.y0);
+          const sy1 = r.y1;
+          const sh = sy1 - sy0;
+          if (sh <= 0) continue;
+          const dy0 = sy0 - splitY;
+          ctx.drawImage(seamBmp, r.x0, sy0, r.x1 - r.x0, sh, r.x0, dy0, r.x1 - r.x0, sh);
+        }
+      }
+      try {
+        return await scratchCanvasToWebp(canvas);
+      } finally {
+        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
+      }
+    } finally {
+      if (typeof pageBmp.close === 'function') pageBmp.close();
+    }
+  }
+
+  async function healWebtoonSeam(topIdx, generation, sourceVersion, imageSignal) {
+    const botIdx = topIdx + 1;
+    const topBase = decodedBaseBlobs.get(topIdx);
+    const botBase = decodedBaseBlobs.get(botIdx);
+    const topDims = state.dims.get(topIdx);
+    const botDims = state.dims.get(botIdx);
+    if (!topBase || !botBase || !topDims || !botDims || topDims.width !== botDims.width) return;
+    const w = topDims.width;
+    const topHalf = Math.min(96, Math.floor(topDims.height / 2));
+    const botHalf = Math.min(96, Math.floor(botDims.height / 2));
+    const totalH = topHalf + botHalf;
+    let seamBlob = null;
+    let topBmp = null;
+    let botBmp = null;
+    try {
+      [topBmp, botBmp] = await Promise.all([createImageBitmap(topBase), createImageBitmap(botBase)]);
+      assertImageActive(generation, imageSignal);
+      const canvas = makeScratchCanvas(w, totalH);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(topBmp, 0, topDims.height - topHalf, w, topHalf, 0, 0, w, topHalf);
+      ctx.drawImage(botBmp, 0, 0, w, botHalf, 0, topHalf, w, botHalf);
+      const bandTop = Math.max(0, topHalf - 8);
+      const bandRows = Math.min(16, totalH - bandTop);
+      const bandData = ctx.getImageData(0, bandTop, w, bandRows);
+      if (!seamBandHasInkContrast(bandData.data, w, bandRows)) {
+        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
+        return;
+      }
+      try {
+        seamBlob = await scratchCanvasToWebp(canvas);
+      } finally {
+        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
+      }
+    } catch (_) {
+      return;
+    } finally {
+      try { topBmp?.close?.(); } catch (_) {}
+      try { botBmp?.close?.(); } catch (_) {}
+    }
+    if (!seamBlob || !seamBlob.size) return;
+
+    const applySeamResult = async (resultBlob, seamRectsHeader) => {
+      if (!(resultBlob instanceof Blob) || !resultBlob.size || state.destroyed || imageSignal.aborted
+          || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
+      let rects = parseSeamRectsHeader(seamRectsHeader, w, totalH);
+      if (!rects.length) {
+        rects = [{ x0: 0, y0: Math.max(0, topHalf - 48), x1: w, y1: Math.min(totalH, topHalf + 48) }];
+      }
+      let seamBmp = null;
+      try {
+        seamBmp = await createImageBitmap(resultBlob);
+        assertImageActive(generation, imageSignal);
+        const [patchedTop, patchedBot] = await Promise.all([
+          patchPageWithSeamRects(topIdx, seamBmp, rects, topHalf, true, topDims.height),
+          patchPageWithSeamRects(botIdx, seamBmp, rects, topHalf, false, botDims.height),
+        ]);
+        if (patchedTop) applyTranslatedBlob(topIdx, patchedTop, generation, sourceVersion);
+        if (patchedBot) applyTranslatedBlob(botIdx, patchedBot, generation, sourceVersion);
+      } catch (_) {
+      } finally {
+        try { seamBmp?.close?.(); } catch (_) {}
+      }
+    };
+
+    try {
+      const outcome = await requestTranslationWithCacheProbe({
+        blob: seamBlob,
+        idx: topIdx,
+        generation,
+        sourceVersion,
+        imageSignal,
+        seamSplitY: topHalf,
+        onAsyncResult: (webp, seamHeader) => { if (webp) void applySeamResult(webp, seamHeader); },
+      });
+      if (outcome.kind === 'ready' && outcome.blob) {
+        await applySeamResult(outcome.blob, outcome.seamRects || '');
+      }
+    } catch (_) {}
+  }
+
+  function enqueuePageTranslation(idx, baseBlob, generation, sourceVersion, imageSignal) {
+    if (offline || state.translationAvailable !== true || setting.readTranslationEnabled !== true) return;
+    if (!(baseBlob instanceof Blob) || !baseBlob.size) return;
+    if (translatedReadyPages.has(idx)) return;
+    setSlotTranslating(idx, true);
+    pendingTranslationTasks.set(idx, { idx, blob: baseBlob, generation, sourceVersion, imageSignal });
+    pumpTranslationQueue();
+  }
+
+  function pickNextTranslationTask() {
+    const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+    let bestIdx = null;
+    let bestScore = Infinity;
+    for (const [idx, task] of pendingTranslationTasks) {
+      if (task.generation !== imageGeneration || task.sourceVersion !== imageSourceVersion
+          || task.imageSignal.aborted || !state.decoded.has(idx)
+          || idx < state.cur - radius - 1 || idx > state.cur + radius + 1) {
+        pendingTranslationTasks.delete(idx);
+        setSlotTranslating(idx, false);
+        continue;
+      }
+      const dist = Math.abs(idx - state.cur) * 2 + (idx < state.cur ? 1 : 0);
+      if (dist < bestScore) {
+        bestScore = dist;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx === null) return null;
+    const chosen = pendingTranslationTasks.get(bestIdx);
+    pendingTranslationTasks.delete(bestIdx);
+    return chosen;
+  }
+
+  function pumpTranslationQueue() {
+    if (state.destroyed || signal.aborted) return;
+    while (activeTranslations < MAX_TRANSLATION_CONCURRENCY && pendingTranslationTasks.size > 0) {
+      const task = pickNextTranslationTask();
+      if (!task) break;
+      activeTranslations++;
+      (async () => {
+        try {
+          const outcome = await requestTranslationWithCacheProbe({
+            blob: task.blob,
+            idx: task.idx,
+            generation: task.generation,
+            sourceVersion: task.sourceVersion,
+            imageSignal: task.imageSignal,
+          });
+          if (outcome.kind === 'ready' && outcome.blob) {
+            applyTranslatedBlob(task.idx, outcome.blob, task.generation, task.sourceVersion);
+            markPageTranslationSettled(task.idx, task.generation, task.sourceVersion, task.imageSignal);
+          } else if (outcome.kind === 'unchanged') {
+            markPageTranslationSettled(task.idx, task.generation, task.sourceVersion, task.imageSignal);
+          } else if (outcome.kind !== 'queued') {
+            setSlotTranslating(task.idx, false);
+          }
+        } catch (_) {
+          setSlotTranslating(task.idx, false);
+        } finally {
+          activeTranslations = Math.max(0, activeTranslations - 1);
+          pumpTranslationQueue();
+        }
+      })();
     }
   }
 
@@ -1650,11 +2054,8 @@ export function mountReader(root, photoId, query, options = {}) {
         displayBlob = decoded.blob;
         state.dims.set(idx, { width: decoded.width, height: decoded.height });
       }
-      const baseDisplayBlob = displayBlob;
-      const translated = await translatePageBlob(displayBlob, idx, generation, sourceVersion, imageSignal);
-      if (translated) displayBlob = translated;
       assertImageActive(generation, imageSignal);
-      // 保留未解码原图的轻量路径；有译图时仅把最终 Blob 换成译图。
+      // 原图/解扰结果 0ms 立即创建 ObjectURL 上屏并释放解码槽位；翻译在后台异步完成后无感热替换。
       let displayUrl;
       if (displayBlob === blob) {
         const url = URL.createObjectURL(blob);
@@ -1666,11 +2067,10 @@ export function mountReader(root, photoId, query, options = {}) {
       const rec = readerDecodedRecord({
         url, generation, sourceVersion, dims: state.dims.get(idx),
       });
-      if (translated && baseDisplayBlob) {
-        rec.origUrl = URL.createObjectURL(baseDisplayBlob);
-      }
       retireDecoded(state.decoded.get(idx));
       state.decoded.set(idx, rec);
+      decodedBaseBlobs.set(idx, displayBlob);
+      enqueuePageTranslation(idx, displayBlob, generation, sourceVersion, imageSignal);
       // 原图不为获取尺寸而预先完整解码；由最终挂载的 <img> 在 onload 后回填。
       // raws LRU 重用时保留先前已验证的尺寸，避免占位比例再次跳动。
       return rec;
@@ -1787,6 +2187,51 @@ export function mountReader(root, photoId, query, options = {}) {
     if (slot.dataset.mounted === '1' && slot.dataset.generation === String(rec.generation)
         && slot.dataset.objectUrl === targetObjectUrl) return;
     const previousObjectUrl = slot.dataset.objectUrl || '';
+    if (pendingTranslationTasks.has(idx)) slot.dataset.translating = '1';
+    // 已挂载同代次图片收到后台译图或接缝修补更新时，直接原地切换 img.src，零白屏闪烁且不丢失翻页缩放态。
+    if (slot.dataset.mounted === '1' && slot.dataset.generation === String(rec.generation)) {
+      const existingImg = slot.querySelector('img');
+      if (existingImg) {
+        const swapAnchor = captureScrollAnchor();
+        slot.dataset.objectUrl = targetObjectUrl;
+        existingImg.onload = () => {
+          backfillReaderImageDimensions({
+            image: existingImg, slot, index: idx, record: rec, state,
+            generation: imageGeneration, sourceVersion: imageSourceVersion,
+          });
+          if (translatedReadyPages.has(idx)) {
+            maybeScheduleNeighborSeams(idx, rec.generation, rec.sourceVersion, imageController.signal);
+          }
+          if (previousObjectUrl && !matchesRecordUrl(previousObjectUrl, rec) && retiredObjectUrls.delete(previousObjectUrl)) {
+            URL.revokeObjectURL(previousObjectUrl);
+          }
+          restoreScrollAnchor(swapAnchor);
+        };
+        existingImg.onerror = () => {
+          if (state.destroyed || !slot.isConnected || slot.dataset.idx !== String(idx)
+              || state.decoded.get(idx) !== rec) return;
+          if (rec.origUrl && rec.url !== rec.origUrl) {
+            retireSingleUrl(rec.url);
+            rec.url = rec.origUrl;
+            slot.dataset.objectUrl = rec.origUrl;
+            existingImg.src = rec.origUrl;
+            return;
+          }
+          URL.revokeObjectURL(rec.url);
+          state.decoded.delete(idx);
+          dropRaw(idx);
+          state.dims.delete(idx);
+          slot.dataset.mounted = '0';
+          delete slot.dataset.generation;
+          delete slot.dataset.objectUrl;
+          clearReservedHeight(slot);
+          slot.replaceChildren(placeholderFor(idx));
+          markError(idx, '图片数据损坏或浏览器无法解码');
+        };
+        existingImg.src = targetObjectUrl;
+        return;
+      }
+    }
     const scrollAnchor = captureScrollAnchor();
     // 保留占位高度直到最终 <img> onload，避免图片请求期间槽位塌陷导致滚动位置跳动。
     if (state.mode === 'scroll' && slot.offsetHeight > 0) {
@@ -1812,6 +2257,9 @@ export function mountReader(root, photoId, query, options = {}) {
         if (slot.dataset.reservedHeight === '1') {
           clearReservedHeight(slot);
           restoreScrollAnchor(beforeResize || scrollAnchor);
+        }
+        if (translatedReadyPages.has(idx)) {
+          maybeScheduleNeighborSeams(idx, rec.generation, rec.sourceVersion, imageController.signal);
         }
       },
       onerror: () => {
@@ -1922,6 +2370,21 @@ export function mountReader(root, photoId, query, options = {}) {
             payloadBlob = dec.blob;
           }
           if (state.destroyed || imageSignal.aborted || generation !== imageGeneration) return;
+          const sha = await blobSha256Hex(payloadBlob);
+          if (state.destroyed || imageSignal.aborted || generation !== imageGeneration) return;
+          if (sha) {
+            const cq = new URLSearchParams({
+              sourceSha256: sha, targetLang: 'zh-CN', pipeline: 'fast', skipUnchanged: '1', v: TRANSLATION_CACHE_TAG,
+            });
+            const probe = await fetch(`/api/translation/cache?${cq.toString()}`, {
+              method: 'GET',
+              credentials: 'same-origin',
+              headers: { 'X-JMW-Data-Source': selectedDataSource() },
+              signal: imageSignal,
+            });
+            await probe.arrayBuffer().catch(() => {});
+            if (probe.ok || probe.status === 204 || probe.status === 202) return;
+          }
           const q = new URLSearchParams({
             aid: String(state.aid || ''),
             photoId: String(state.photoId || ''),
@@ -1930,6 +2393,7 @@ export function mountReader(root, photoId, query, options = {}) {
             pipeline: 'fast',
             waitMs: '0',
           });
+          if (sha) q.set('sourceSha256', sha);
           const r = await fetch(`/api/translation/page?${q.toString()}`, {
             method: 'POST',
             headers: {
@@ -1956,7 +2420,14 @@ export function mountReader(root, photoId, query, options = {}) {
       URL.revokeObjectURL(rec.origUrl);
     }
     state.decoded.delete(idx);
+    pendingTranslationTasks.delete(idx);
+    decodedBaseBlobs.delete(idx);
+    activeTranslatedBlobs.delete(idx);
+    translatedReadyPages.delete(idx);
+    completedSeams.delete(idx);
+    completedSeams.delete(idx - 1);
     const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    if (slot) delete slot.dataset.translating;
     if (matchesRecordUrl(slot?.dataset.objectUrl, rec)) {
       slot.dataset.mounted = '0';
       delete slot.dataset.generation;

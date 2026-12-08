@@ -1008,6 +1008,11 @@ body.reading #main { padding: 0; }
   background: rgba(0, 0, 0, .58); color: #eee; font-size: 11px; padding: 2px 8px;
   border: 1px solid rgba(255, 255, 255, .08); border-radius: 999px; z-index: 2;
 }
+#reader .slot[data-translating="1"] .page-num::after {
+  content: " · 译";
+  color: #8ab4f8;
+  opacity: .92;
+}
 #reader.hide-page-numbers .page-num { display: none !important; }
 #reader .r-center {
   position: absolute; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 30;

@@ -215,15 +215,37 @@ class TranslationJobManager:
             raise ValueError("invalid cache key")
         return self.manifests_dir / f"{cache_key}.json"
 
-    def _cache_key(self, source: bytes, target_lang: str) -> tuple[str, str]:
-        source_sha = hashlib.sha256(source).hexdigest()
-        identity = {
+    def _cache_key_for_sha(self, source_sha: str, target_lang: str, seam_split_y: int = 0) -> str:
+        identity: dict[str, Any] = {
             "sourceSha256": source_sha,
             "targetLang": target_lang,
             "pipelineVersion": self.pipeline_version,
         }
+        if seam_split_y > 0:
+            identity["seamSplitY"] = int(seam_split_y)
         encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest(), source_sha
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _cache_key(self, source: bytes, target_lang: str, seam_split_y: int = 0) -> tuple[str, str]:
+        source_sha = hashlib.sha256(source).hexdigest()
+        return self._cache_key_for_sha(source_sha, target_lang, seam_split_y), source_sha
+
+    def lookup(self, source_sha: str, metadata: dict[str, str]) -> dict[str, Any] | None:
+        """Probe disk cache or active in-flight job by source SHA-256 without uploading image bytes."""
+        normalized_sha = str(source_sha or "").strip().lower()
+        if not KEY_RE.fullmatch(normalized_sha):
+            return None
+        target_lang = metadata.get("targetLang", "zh-CN")
+        seam_split_y = int(metadata.get("seamSplitY") or "0")
+        cache_key = self._cache_key_for_sha(normalized_sha, target_lang, seam_split_y)
+        with self._lock:
+            cached = self._read_cached(cache_key, normalized_sha, metadata)
+            if cached is not None:
+                return cached
+            existing = self._inflight.get(cache_key)
+            if existing is not None:
+                return self.snapshot(existing)
+        return None
 
     def _read_cached(self, cache_key: str, source_sha: str, metadata: dict[str, str]) -> dict[str, Any] | None:
         output_path = self.result_path(cache_key)
@@ -253,7 +275,8 @@ class TranslationJobManager:
 
     def submit(self, source: bytes, metadata: dict[str, str]) -> dict[str, Any]:
         target_lang = metadata.get("targetLang", "zh-CN")
-        cache_key, source_sha = self._cache_key(source, target_lang)
+        seam_split_y = int(metadata.get("seamSplitY") or "0")
+        cache_key, source_sha = self._cache_key(source, target_lang, seam_split_y)
         with self._lock:
             cached = self._read_cached(cache_key, source_sha, metadata)
             if cached is not None:
@@ -296,7 +319,14 @@ class TranslationJobManager:
             job.status = "processing"
             job.updated_at = time.time()
         try:
-            output, stats = self.pipeline.process(job.source)
+            seam_split_y = int(job.metadata.get("seamSplitY") or "0")
+            if seam_split_y > 0:
+                try:
+                    output, stats = self.pipeline.process(job.source, seam_split_y=seam_split_y)
+                except TypeError:
+                    output, stats = self.pipeline.process(job.source)
+            else:
+                output, stats = self.pipeline.process(job.source)
             self._write_cache(job, output, stats)
             stats_dict = stats.as_dict() if isinstance(stats, PipelineStats) else dict(stats or {})
             with self._lock:
@@ -633,6 +663,15 @@ def _metadata(request: Request) -> dict[str, str]:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha):
             raise HTTPException(status_code=400, detail="sourceSha256 参数格式无效")
         metadata["sourceSha256"] = expected_sha.lower()
+    seam_raw = value("seamSplitY", "x-seam-split-y")
+    if seam_raw:
+        try:
+            seam_val = int(seam_raw)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="seamSplitY 参数格式无效")
+        if seam_val < 16 or seam_val > 1024:
+            raise HTTPException(status_code=400, detail="seamSplitY 超出允许范围")
+        metadata["seamSplitY"] = str(seam_val)
     return metadata
 
 
@@ -781,6 +820,23 @@ def create_app(
             status_code = 202
         headers = {"Retry-After": "1"} if status_code == 202 else {}
         return JSONResponse(status_code=status_code, content=submission, headers=headers)
+
+    @app.get("/v1/cache/{source_sha}")
+    async def get_cache(source_sha: str, request: Request) -> JSONResponse:
+        guard(request)
+        ensure_ready()
+        clean_sha = str(source_sha or "").strip().lower()
+        if not KEY_RE.fullmatch(clean_sha):
+            raise HTTPException(status_code=400, detail="sourceSha256 参数格式无效")
+        metadata = _metadata(request)
+        found = service_manager.lookup(clean_sha, metadata)
+        if found is None:
+            return JSONResponse(status_code=404, content={"status": "miss"})
+        if found.get("status") == "ready":
+            return JSONResponse(status_code=200, content=found)
+        if found.get("status") == "error":
+            return JSONResponse(status_code=502, content=found)
+        return JSONResponse(status_code=202, content=found, headers={"Retry-After": "1"})
 
     @app.get("/v1/jobs/{job_id}")
     async def get_job(job_id: str, request: Request) -> dict[str, Any]:

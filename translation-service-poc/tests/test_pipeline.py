@@ -334,3 +334,117 @@ def test_v5_prevents_partial_radical_and_low_conf_mistranslations():
     _, astats = StubOCRPipeline(det_low_c).process(abuf.getvalue())
     assert astats.edits == 1
     assert astats.skipped_chars == 1
+
+
+def test_v6_large_title_tilted_box_closed_halo_serif_and_seam():
+    import numpy as np
+    from pipeline import _detect_serif_stroke_anisotropy, _extract_enclosed_halo_ink
+
+    pipeline = TranslationPipeline()
+
+    # 1) Large 118px-tall chapter title on 720x700 slice (e.g. pg=62 "男以稀為貴")
+    title_img = Image.new("RGB", (720, 700), (252, 252, 250))
+    title_font = ImageFont.truetype(str(pipeline.font_path), 98)
+    ImageDraw.Draw(title_img).text((64, 18), "男以稀為貴", font=title_font, fill=(18, 18, 18))
+    tbuf = io.BytesIO()
+    title_img.save(tbuf, format="PNG")
+    tdet = Detection(((54.0, 14.0), (620.0, 14.0), (620.0, 134.0), (54.0, 134.0)), "男以稀為貴", 0.78)
+    _, tstats = StubOCRPipeline(tdet).process(tbuf.getvalue())
+    assert tstats.eligible_detections == 1
+    assert tstats.edits == 2
+    assert tstats.skipped_chars == 0
+
+    # 2) Vectorized Serif (Mingti thin-horizontal / thick-vertical) vs Sans (Heiti uniform) anisotropy
+    serif_mask = np.zeros((44, 44), dtype=np.uint8)
+    serif_mask[8:10, 6:38] = 255   # 2px thin horizontal bar
+    serif_mask[24:26, 8:36] = 255  # 2px thin horizontal bar
+    serif_mask[6:38, 14:18] = 255  # 4px thick vertical stem
+    serif_mask[6:38, 28:32] = 255  # 4px thick vertical stem
+    is_serif, sw_v = _detect_serif_stroke_anisotropy(serif_mask, 32.0)
+    assert is_serif is True and sw_v >= 3.5
+
+    sans_mask = np.zeros((44, 44), dtype=np.uint8)
+    sans_mask[8:12, 6:38] = 255    # 4px horizontal bar
+    sans_mask[24:28, 8:36] = 255   # 4px horizontal bar
+    sans_mask[6:38, 14:18] = 255   # 4px vertical stem
+    sans_mask[6:38, 28:32] = 255   # 4px vertical stem
+    is_serif_sans, _ = _detect_serif_stroke_anisotropy(sans_mask, 32.0)
+    assert is_serif_sans is False
+
+    # 3) Closed white-halo floating text over textured saturated artwork (panel_colour == None)
+    art = np.zeros((130, 280, 3), dtype=np.uint8)
+    xs_grid = np.arange(280, dtype=np.int32)[None, :]
+    ys_grid = np.arange(130, dtype=np.int32)[:, None]
+    art[:, :, 0] = np.clip(90 + ((xs_grid * 5 + ys_grid * 3) % 130), 0, 200).astype(np.uint8)
+    art[:, :, 1] = np.clip(45 + ((xs_grid * 3 + ys_grid * 7) % 110), 0, 170).astype(np.uint8)
+    art[:, :, 2] = np.clip(110 + ((xs_grid * 7 + ys_grid * 2) % 120), 0, 210).astype(np.uint8)
+    art_im = Image.fromarray(art)
+    adraw = ImageDraw.Draw(art_im)
+    hfont = ImageFont.truetype(str(pipeline.font_path), 34)
+    adraw.text((38, 44), "這真是奇蹟", font=hfont, fill=(252, 252, 252), stroke_width=4, stroke_fill=(252, 252, 252))
+    adraw.text((38, 44), "這真是奇蹟", font=hfont, fill=(18, 18, 18))
+    halo_check = _extract_enclosed_halo_ink(np.asarray(art_im)[36:92, 30:236])
+    assert halo_check is not None
+    abuf = io.BytesIO()
+    art_im.save(abuf, format="PNG")
+    adet = Detection(((32.0, 38.0), (232.0, 38.0), (232.0, 90.0), (32.0, 90.0)), "這真是奇蹟", 0.90)
+    a_out, astats = StubOCRPipeline(adet).process(abuf.getvalue())
+    assert astats.edits == 2
+    assert astats.skipped_chars == 0
+    ref_wbuf = io.BytesIO()
+    art_im.save(ref_wbuf, format="WEBP", quality=pipeline.webp_quality, method=pipeline.webp_method)
+    with Image.open(io.BytesIO(a_out)) as a_rend, Image.open(io.BytesIO(ref_wbuf.getvalue())) as a_ref:
+        # Artwork pixels outside the floating text box are untouched (<= 1.5 LSB WebP macroblock variance)
+        assert float(np.abs(np.asarray(a_ref)[:20, :].astype(float) - np.asarray(a_rend)[:20, :].astype(float)).mean()) < 1.5
+
+    # 4) Slanted 30-degree dialogue box deskew + rotated writeback
+    layer = Image.new("RGBA", (260, 120), (255, 255, 255, 0))
+    sfont = ImageFont.truetype(str(pipeline.font_path), 32)
+    ImageDraw.Draw(layer).text((36, 40), "這裡好熱鬧", font=sfont, fill=(20, 20, 20, 255))
+    rotated = layer.rotate(-30, resample=Image.Resampling.BICUBIC, expand=True)
+    slanted_page = Image.new("RGB", (rotated.width + 40, rotated.height + 40), (255, 255, 255))
+    slanted_page.paste(rotated, (20, 20), rotated)
+    # Transform upright box corners ((32, 36) -> (210, 78)) by -30 deg in screen space (+30 deg down-right)
+    import math
+
+    cx0, cy0 = layer.width / 2.0, layer.height / 2.0
+    cx1, cy1 = rotated.width / 2.0 + 20.0, rotated.height / 2.0 + 20.0
+    rad = math.radians(30.0)
+    rot_poly = tuple(
+        (
+            cx1 + (px - cx0) * math.cos(rad) - (py - cy0) * math.sin(rad),
+            cy1 + (px - cx0) * math.sin(rad) + (py - cy0) * math.cos(rad),
+        )
+        for px, py in ((32.0, 36.0), (210.0, 36.0), (210.0, 78.0), (32.0, 78.0))
+    )
+    sl_buf = io.BytesIO()
+    slanted_page.save(sl_buf, format="PNG")
+    sl_det = Detection(rot_poly, "這裡好熱鬧", 0.88)
+    sl_out, sl_stats = StubOCRPipeline(sl_det).process(sl_buf.getvalue())
+    assert sl_stats.eligible_detections == 1
+    assert sl_stats.edits == 4
+
+    # 5) Webtoon cross-slice seam mode (seam_split_y=96) edits ONLY straddling boxes and records seam_rects
+    seam_im = Image.new("RGB", (720, 192), (255, 255, 255))
+    mfont = ImageFont.truetype(str(pipeline.font_path), 30)
+    s_draw = ImageDraw.Draw(seam_im)
+    s_draw.text((80, 16), "頂部不跨縫", font=mfont, fill=(20, 20, 20))
+    s_draw.text((80, 76), "不是只剩歐吉桑", font=mfont, fill=(20, 20, 20))
+    seam_buf = io.BytesIO()
+    seam_im.save(seam_buf, format="PNG")
+
+    class MultiStubPipeline(TranslationPipeline):
+        def _detect(self, _arr, seam_split_y=0):
+            _ = seam_split_y
+            return [
+                Detection(((76.0, 12.0), (250.0, 12.0), (250.0, 52.0), (76.0, 52.0)), "頂部不跨縫", 0.92),
+                Detection(((76.0, 72.0), (320.0, 72.0), (320.0, 114.0), (76.0, 114.0)), "不是只剩歐吉桑", 0.92),
+            ]
+
+    seam_out, seam_stats = MultiStubPipeline().process(seam_buf.getvalue(), seam_split_y=96)
+    assert seam_stats.eligible_detections == 1
+    assert seam_stats.edits == 1
+    assert len(seam_stats.seam_rects) == 1
+    with Image.open(io.BytesIO(seam_out)) as seam_rend:
+        # Non-straddling box at y=12..52 is untouched (within WebP q95 encoding tolerance)
+        assert float(np.abs(np.asarray(seam_im)[10:56, :].astype(float) - np.asarray(seam_rend)[10:56, :].astype(float)).mean()) < 1.5

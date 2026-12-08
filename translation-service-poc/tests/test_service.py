@@ -508,3 +508,49 @@ def test_failed_pipeline_job_returns_502_not_202(tmp_path):
         )
         assert res.status_code == 502
         assert res.json()["status"] == "error"
+
+
+def test_zero_upload_cache_lookup_and_seam_split_key_isolation(tmp_path):
+    import hashlib
+
+    raw = image_bytes((18, 34, 56))
+    sha = hashlib.sha256(raw).hexdigest()
+    auth = {"Authorization": "Bearer secret"}
+    post_headers = {**auth, "Content-Type": "image/png"}
+
+    # 1) Miss -> 404, In-flight -> 202, Ready -> 200
+    with make_client(tmp_path, delay=0.2, inline_wait_ms=0) as client:
+        miss = client.get(f"/v1/cache/{sha}?targetLang=zh-CN", headers=auth)
+        assert miss.status_code == 404
+
+        submitted = client.post("/v1/translate/page?waitMs=0", content=raw, headers=post_headers)
+        assert submitted.status_code == 202
+        job_id = submitted.json()["jobId"]
+
+        inflight = client.get(f"/v1/cache/{sha}?targetLang=zh-CN", headers=auth)
+        assert inflight.status_code == 202
+        assert inflight.json()["jobId"] == job_id
+
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            probe = client.get(f"/v1/cache/{sha}?targetLang=zh-CN", headers=auth)
+            if probe.status_code == 200:
+                break
+            time.sleep(0.03)
+        assert probe.status_code == 200
+        assert probe.json()["cacheHit"] is True
+        full_cache_key = probe.json()["cacheKey"]
+
+        # 2) seamSplitY produces an isolated cache key (so seam strip never collides with full page)
+        seam_miss = client.get(f"/v1/cache/{sha}?targetLang=zh-CN&seamSplitY=96", headers=auth)
+        assert seam_miss.status_code == 404
+        seam_done = client.post(
+            "/v1/translate/page?waitMs=1000&seamSplitY=96",
+            content=raw,
+            headers=post_headers,
+        )
+        assert seam_done.status_code == 200
+        assert seam_done.json()["cacheKey"] != full_cache_key
+        seam_hit = client.get(f"/v1/cache/{sha}?targetLang=zh-CN&seamSplitY=96", headers=auth)
+        assert seam_hit.status_code == 200
+        assert seam_hit.json()["cacheKey"] == seam_done.json()["cacheKey"]

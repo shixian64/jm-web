@@ -328,6 +328,7 @@ const API_METHODS = Object.freeze({
   '/img': ['GET'],
   '/translation/page': ['POST'],
   '/translation/job': ['GET'],
+  '/translation/cache': ['GET'],
   '/setting': ['GET'],
   '/ai/config': ['GET'],
   '/ai/chat': ['POST'],
@@ -2725,6 +2726,17 @@ async function api(req, res, u, requestSignal) {
         }, { 'Retry-After': '1' });
       }
       return await translationProxy.handleJob({ req, res, u, requestSignal, clientKey: clientIp(req) });
+
+    case '/translation/cache':
+      if (!rateLimit(`translation-job:${clientIp(req)}`, 600, 60_000) ||
+          !rateLimit('translation-job:global', 4000, 60_000)) {
+        return sendJson(res, 429, {
+          status: 'busy',
+          error: 'translation_rate_limited',
+          retryAfterMs: 1000,
+        }, { 'Retry-After': '1' });
+      }
+      return await translationProxy.handleCache({ req, res, u, requestSignal, clientKey: clientIp(req) });
 
     /* ---- 高级功能 ---- */
     case '/ai/config':

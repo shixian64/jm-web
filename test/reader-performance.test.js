@@ -29,6 +29,9 @@ function deferred() {
     readerRawCacheBytes,
     blobByteSize,
     recommendedDecodeConcurrency,
+    blobSha256Hex,
+    parseSeamRectsHeader,
+    seamBandHasInkContrast,
   } = await import(readerUrl);
   const descrambleUrl = pathToFileURL(path.resolve(__dirname, '..', 'public', 'js', 'descramble.js')).href;
   const { validateDecodeDimensions } = await import(descrambleUrl);
@@ -209,6 +212,30 @@ function deferred() {
   assert.strictEqual(backfillReaderImageDimensions({
     image: invalidImage, slot, index: 3, record, state, generation: 7, sourceVersion: 2,
   }), false);
+
+  // doDecode 不得在返回首屏 rec 前同步 await 翻译请求，确保解扰后 0ms 上屏并立即归还解码槽位。
+  const decodeBody = source.slice(decodeStart, decodeEnd);
+  assert.ok(!/await\s+translatePageBlob/.test(decodeBody) && !/await\s+requestTranslationWithCacheProbe/.test(decodeBody),
+    'doDecode 不得同步阻塞等待翻译网络请求');
+
+  // SHA-256 零上传缓存摘要、跨切片接缝框解析与空白接缝快速跳过判定。
+  const sampleBlob = new Blob([Buffer.from('jm-web-v6-cache-probe')], { type: 'image/webp' });
+  const digest = await blobSha256Hex(sampleBlob);
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.deepStrictEqual(
+    parseSeamRectsHeader('76,66,328,116;-5,10,900,220;bad', 720, 192),
+    [{ x0: 76, y0: 66, x1: 328, y1: 116 }, { x0: 0, y0: 10, x1: 720, y1: 192 }],
+  );
+  const blankSeam = new Uint8ClampedArray(64 * 8 * 4).fill(255);
+  assert.strictEqual(seamBandHasInkContrast(blankSeam, 64, 8), false);
+  const inkedSeam = new Uint8ClampedArray(64 * 8 * 4).fill(255);
+  for (let x = 12; x < 36; x++) {
+    const off = (4 * 64 + x) * 4;
+    inkedSeam[off] = 18;
+    inkedSeam[off + 1] = 18;
+    inkedSeam[off + 2] = 18;
+  }
+  assert.strictEqual(seamBandHasInkContrast(inkedSeam, 64, 8), true);
 
   console.log('reader performance all pass');
 })().catch((error) => {
