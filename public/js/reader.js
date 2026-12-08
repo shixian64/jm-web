@@ -176,7 +176,7 @@ export function recommendedDecodeConcurrency({ deviceMemory, memoryOptimized = f
   return 3;
 }
 
-const TRANSLATION_CACHE_TAG = 'v6';
+const TRANSLATION_CACHE_TAG = 'v7';
 
 export async function blobSha256Hex(blob) {
   if (!(blob instanceof Blob) || !blob.size || typeof blob.arrayBuffer !== 'function') return '';

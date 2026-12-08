@@ -448,3 +448,93 @@ def test_v6_large_title_tilted_box_closed_halo_serif_and_seam():
     with Image.open(io.BytesIO(seam_out)) as seam_rend:
         # Non-straddling box at y=12..52 is untouched (within WebP q95 encoding tolerance)
         assert float(np.abs(np.asarray(seam_im)[10:56, :].astype(float) - np.asarray(seam_rend)[10:56, :].astype(float)).mean()) < 1.5
+
+
+def test_v7_condensed_banner_neighbor_bleed_baseline_and_minor_tilt():
+    import math
+    import numpy as np
+
+    pipeline = TranslationPipeline()
+
+    # 1) Condensed tall extra-bold banner ("即將接收男學生！", ~54x112 aspect 0.48:1):
+    # replacement glyphs "将" and "学" must match the full 112px tall envelope, not shrink to 54px!
+    tall_chars = Image.new("RGB", (720, 220), (255, 255, 255))
+    big_font = ImageFont.truetype(str(pipeline.font_path), 116)
+    for idx, ch in enumerate("即將接收男學生"):
+        cell = Image.new("L", (140, 150), 255)
+        ImageDraw.Draw(cell).text((10, 8), ch, font=big_font, fill=16, stroke_width=2, stroke_fill=16)
+        c_arr = np.asarray(cell)
+        ys, xs = np.where(c_arr < 200)
+        tight = cell.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+        condensed = tight.resize((54, 112), resample=Image.Resampling.LANCZOS)
+        rgb_cell = Image.merge("RGB", (condensed, condensed, condensed))
+        tall_chars.paste(rgb_cell, (44 + idx * 82, 52))
+    t_buf = io.BytesIO()
+    tall_chars.save(t_buf, format="PNG")
+    t_xs = tuple(float(44 + idx * 82 + 27) for idx in range(7))
+    t_det = Detection(
+        ((40.0, 48.0), (610.0, 48.0), (610.0, 168.0), (40.0, 168.0)),
+        "即將接收男學生",
+        0.94,
+        char_page_xs=t_xs,
+    )
+    t_out, t_stats = StubOCRPipeline(t_det).process(t_buf.getvalue())
+    assert t_stats.edits == 2
+    with Image.open(io.BytesIO(t_out)) as t_rend:
+        t_arr = np.asarray(t_rend)
+        # Measure rendered vertical ink height of "将" (idx=1, x=126..180) vs untouched "即" (idx=0, x=44..98)
+        ji_ys, _ = np.where(t_arr[46:172, 44:98].mean(axis=2) < 150)
+        jiang_ys, _ = np.where(t_arr[46:172, 124:182].mean(axis=2) < 150)
+        ji_h = int(ji_ys.max()) - int(ji_ys.min()) + 1
+        jiang_h = int(jiang_ys.max()) - int(jiang_ys.min()) + 1
+        assert jiang_h >= ji_h * 0.88, f"condensed glyph shrunk: {jiang_h} vs {ji_h}"
+
+    # 2) Neighbor-line top intrusion ("真的沒關係" bottom strokes intruding into "副會長" top):
+    # "会" and "长" must stay on "副"'s baseline rather than jumping upward toward the intruding line!
+    two_line = Image.new("RGB", (300, 150), (255, 255, 255))
+    dfont = ImageFont.truetype(str(pipeline.font_path), 36)
+    ldraw = ImageDraw.Draw(two_line)
+    ldraw.text((34, 18), "真的沒關係嗎", font=dfont, fill=(20, 20, 20))
+    ldraw.text((64, 76), "副會長", font=dfont, fill=(20, 20, 20))
+    l_buf = io.BytesIO()
+    two_line.save(l_buf, format="PNG")
+    # Detection box top y=52 intentionally intrudes into the bottom of line 1 (y=18..58)!
+    l_det = Detection(
+        ((58.0, 52.0), (186.0, 52.0), (186.0, 122.0), (58.0, 122.0)),
+        "副會長",
+        0.88,
+        char_page_xs=(82.0, 120.0, 158.0),
+    )
+    l_out, l_stats = StubOCRPipeline(l_det).process(l_buf.getvalue())
+    assert l_stats.edits == 2
+    with Image.open(io.BytesIO(l_out)) as l_rend:
+        l_arr = np.asarray(l_rend)
+        fu_ys, _ = np.where(l_arr[68:132, 60:102].mean(axis=2) < 150)
+        hui_ys, _ = np.where(l_arr[68:132, 102:142].mean(axis=2) < 150)
+        fu_mid = 0.5 * float(int(fu_ys.min()) + int(fu_ys.max()))
+        hui_mid = 0.5 * float(int(hui_ys.min()) + int(hui_ys.max()))
+        assert abs(fu_mid - hui_mid) <= 3.0, f"baseline jump: fu={fu_mid} hui={hui_mid}"
+
+    # 3) Medium 11-degree tilt (< 18 deg!) + fused trailing ellipsis ("這正是因為...")
+    sl_layer = Image.new("RGBA", (300, 100), (255, 255, 255, 0))
+    ImageDraw.Draw(sl_layer).text((24, 30), "這正是因為...", font=dfont, fill=(20, 20, 20, 255))
+    rot11 = sl_layer.rotate(-11, resample=Image.Resampling.BICUBIC, expand=True)
+    sl_page = Image.new("RGB", (rot11.width + 40, rot11.height + 40), (255, 255, 255))
+    sl_page.paste(rot11, (20, 20), rot11)
+    cx0, cy0 = sl_layer.width / 2.0, sl_layer.height / 2.0
+    cx1, cy1 = rot11.width / 2.0 + 20.0, rot11.height / 2.0 + 20.0
+    rad = math.radians(11.0)
+    poly11 = tuple(
+        (
+            cx1 + (px - cx0) * math.cos(rad) - (py - cy0) * math.sin(rad),
+            cy1 + (px - cx0) * math.sin(rad) + (py - cy0) * math.cos(rad),
+        )
+        for px, py in ((20.0, 26.0), (254.0, 26.0), (254.0, 74.0), (20.0, 74.0))
+    )
+    rel_xs = (22.0, 58.0, 94.0, 130.0, 166.0, 196.0, 208.0, 220.0)
+    s11_buf = io.BytesIO()
+    sl_page.save(s11_buf, format="PNG")
+    s11_det = Detection(poly11, "這正是因為...", 0.89, char_page_xs=rel_xs)
+    _, s11_stats = StubOCRPipeline(s11_det).process(s11_buf.getvalue())
+    assert s11_stats.edits == 2
+    assert s11_stats.skipped_chars == 0
