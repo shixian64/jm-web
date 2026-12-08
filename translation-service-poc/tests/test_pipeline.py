@@ -281,3 +281,56 @@ def test_v4_small_padded_tile_keeps_ndarray_boxes_for_rapidocr_sorter():
     dets = TranslationPipeline()._detect_tile_locked(FakeOCR(), small_tile)
     assert len(dets) == 1
     assert dets[0].text == "測試"
+
+
+def test_v5_prevents_partial_radical_and_low_conf_mistranslations():
+    import numpy as np
+    from pipeline import _is_watermark_noise, _strip_text_coords_confs
+
+    pipeline = TranslationPipeline()
+    # 1) Prefix-collision safety on real words
+    assert pipeline._translate("難道是保護我的距離啊") == "难道是保护我的距离啊"
+    assert pipeline._translate("嚴重性不逼你") == "严重性不逼你"
+
+    # 2) Watermark noise filtering and glued suffix stripping with 1-to-1 coordinate alignment
+    assert _is_watermark_noise("jmcomic") is True
+    assert _is_watermark_noise("mcornic") is True
+    assert _is_watermark_noise("理事長孫女") is False
+    txt, xs, cs = _strip_text_coords_confs(
+        "理事長孫女comi",
+        tuple(float(i * 10) for i in range(9)),
+        tuple(0.9 for _ in range(9)),
+    )
+    assert txt == "理事長孫女"
+    assert len(xs) == 5 and len(cs) == 5
+
+    # 3) Never overwrite Traditional 嗎 with 妈 or 託 with 记 when legacy OCR emits wrong Simplified token
+    font = ImageFont.truetype(str(pipeline.font_path), 28)
+    bubble = Image.new("RGB", (260, 80), (255, 255, 255))
+    ImageDraw.Draw(bubble).text((24, 22), "進來搞嗎", font=font, fill=(20, 20, 20))
+    buf = io.BytesIO()
+    bubble.save(buf, format="PNG")
+    # Simulate legacy OCR misreading 進->进, 來->来, 嗎->妈 (all Simplified tokens)
+    det_misread = Detection(((20.0, 18.0), (150.0, 18.0), (150.0, 58.0), (20.0, 58.0)), "进来搞妈", 0.82)
+    out_bytes, stats = StubOCRPipeline(det_misread).process(buf.getvalue())
+    with Image.open(io.BytesIO(out_bytes)) as out_im:
+        orig_ma = np.asarray(bubble)[20:58, 104:146]
+        rend_ma = np.asarray(out_im)[20:58, 104:146]
+        # 嗎 on the right is NOT overwritten by 妈
+        assert float(np.abs(orig_ma.astype(float) - rend_ma.astype(float)).mean()) < 3.0
+
+    # 4) Per-character CTC confidence gate skips uncertain hallucinated token while translating confident ones
+    age_img = Image.new("RGB", (260, 80), (255, 255, 255))
+    ImageDraw.Draw(age_img).text((24, 22), "這歲的男生", font=font, fill=(20, 20, 20))
+    abuf = io.BytesIO()
+    age_img.save(abuf, format="PNG")
+    # Simulate 這 (conf=0.95) + 歲 hallucinated as 綫 (conf=0.35)
+    det_low_c = Detection(
+        ((20.0, 18.0), (185.0, 18.0), (185.0, 58.0), (20.0, 58.0)),
+        "這綫的男生",
+        0.82,
+        char_confs=(0.95, 0.35, 0.96, 0.97, 0.96),
+    )
+    _, astats = StubOCRPipeline(det_low_c).process(abuf.getvalue())
+    assert astats.edits == 1
+    assert astats.skipped_chars == 1

@@ -1,35 +1,33 @@
-"""Fast, span-exact manga & webtoon page translation pipeline (v4).
+"""Fast, span-exact manga & webtoon page translation pipeline (v5).
 
-Fuses pure-CPU computer-vision and typesetting operators inspired by
-``prism-t``, ``BallonsTranslator``, ``manga-image-translator``, and
-``Saber-Translator`` — requiring zero extra ML/LLM models:
+Combines the unified 18,385-character ``PP-OCRv5`` mobile ONNX detector &
+recognizer (99.92% Traditional Chinese daily character coverage on 2 CPU threads)
+with pure-CPU computer-vision and typesetting operators inspired by ``prism-t``,
+``BallonsTranslator``, ``manga-image-translator``, and ``Saber-Translator``:
 
-* Bounded 2-thread ONNX Runtime sessions with ``allow_spinning="0"`` plus
-  resolution-adaptive detection & aspect-preserving long-strip slicing so high-res
-  vertical manga columns are neither under-resolved nor thrashed under CFS quotas.
+* Auto-discovers SHA-256-verified ``PP-OCRv5`` mobile ONNX weights (falling back
+  cleanly to built-in ``RapidOCR`` weights in lightweight test environments) with
+  bounded 2-thread ORT sessions and ``allow_spinning="0"``.
+* Per-character CTC token confidence gating + strict full-glyph complement
+  verification (eliminating loose partial-radical guessing and OOV hallucinations)
+  plus automatic ``jmcomic`` watermark filtering.
 * Multi-column vertical box splitting, inter-column valley de-overlapping, and
-  morphological ``Vertical Fence`` + connected-component core-ownership isolation
-  to eliminate neighbor-column bleed and edge-sliver OCR hallucinations.
-* 2D Haar wavelet MAD noise self-calibration, RGB per-channel Otsu + distance-
-  transform hysteresis ink extraction, wide caption-band recovery, and contrast-
-  polarity auto-detection (supporting white, ivory, pastel, dark, and smooth
-  mid-tone narration bands with dark, coloured, or inverted white lettering).
-* Variance-gated clean-plate restoration: two-level coarse-to-fine Laplace
-  Dirichlet harmonic solver (``Delta u = 0``) excluding preserved neighbor ink
-  from boundary conditions, residue self-audit, and strict mask-only writeback
-  (``L_inf == 0`` outside edited glyphs).
-* Exact L2 Euclidean Distance Transform (EDT) physical stroke-width font-weight
-  calibration, outer halo/outline preservation, ``CJK_H2V`` vertical punctuation,
-  and 2x Lanczos supersampled tight-bbox glyph compositing.
+  morphological ``Vertical Fence`` + connected-component core-ownership isolation.
+* 2D Haar wavelet MAD noise self-calibration, multi-channel contrast + EDT
+  hysteresis ink extraction, wide/mid-tone caption recovery, two-level Laplace
+  Dirichlet clean-plate solver (``L_inf == 0`` outside edited glyphs), and FWHM
+  physical stroke-width font-weight calibration.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
 import io
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Iterable
@@ -67,8 +65,13 @@ else:
 
 
 LOG = logging.getLogger("translation-service.pipeline")
-PIPELINE_VERSION = "fast-t2s-fusion-v4"
+PIPELINE_VERSION = "fast-t2s-ppocrv5-v5"
 _GAUSSIAN_MAD_SCALE = 0.6744897501960817
+
+PPOCRV5_DET_FILENAME = "ch_PP-OCRv5_det_mobile.onnx"
+PPOCRV5_REC_FILENAME = "ch_PP-OCRv5_rec_mobile.onnx"
+PPOCRV5_DET_SHA256 = "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"
+PPOCRV5_REC_SHA256 = "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5"
 
 # Vertical CJK compatibility glyph mapping (adapted from manga-image-translator & prism-t)
 CJK_H2V: dict[str, str] = {
@@ -122,13 +125,11 @@ OCR_REPAIRS = {
     "道鹰": "這麼",
     "什座": "什麼",
     "怎座": "怎麼",
-    "道是": "這是",
     "道麼": "這麼",
     "道魔": "這麼",
     "道磨": "這麼",
     "道裡": "這裡",
     "道裏": "這裏",
-    "道邊": "這邊",
     "道個": "這個",
     "道种": "這種",
     "道種": "這種",
@@ -202,7 +203,6 @@ OCR_REPAIRS = {
     "筱來": "後來",
     "筱来": "後來",
     "剪動": "勞動",
-    "重性": "複性",
     "怎麼瓣": "怎麼辦",
     "怎樣瓣": "怎麼辦",
     "怎瓣": "怎辦",
@@ -245,8 +245,6 @@ OCR_REPAIRS = {
     "镶他": "讓他",
     "镶她": "讓她",
     "不镶": "不讓",
-    "護我": "讓我",
-    "要護": "要讓",
     "别阐": "別開",
     "別阐": "別開",
     "放翩": "放開",
@@ -262,20 +260,14 @@ OCR_REPAIRS = {
     "阐始": "開始",
     "阐心": "開心",
     "阐玩": "開玩",
-    "離啊": "誰啊",
-    "離呀": "誰呀",
     "討厥": "討厭",
     "讨厥": "討厭",
     "好属害": "好厲害",
     "太属害": "太厲害",
-    "逼來": "過來",
-    "逼来": "過來",
-    "逼去": "過去",
     "迥來": "過來",
     "迥来": "過來",
     "迥去": "過去",
     "難逼": "難過",
-    "不逼": "不過",
     "没間题": "沒問題",
     "沒間題": "沒問題",
     "没間題": "沒問題",
@@ -320,8 +312,6 @@ OCR_REPAIRS = {
     "雞受": "難受",
     "雞看": "難看",
     "雞以": "難以",
-    "好雞": "好難",
-    "太雞": "太難",
     "困雞": "困難",
     "困魅": "困難",
     "實的起": "買的起",
@@ -387,7 +377,6 @@ OCR_REPAIRS = {
     "懿真": "認真",
     "魔话": "廢話",
     "魔話": "廢話",
-    "等碼": "籌碼",
     "虚理": "處理",
     "相虚": "相處",
     "壤虚": "壞處",
@@ -502,10 +491,54 @@ S2T_EXTRA_VARIANTS: dict[str, tuple[str, ...]] = {
     "赞": ("讚", "贊"),
 }
 
-# Simplified codepoints that are ALSO valid distinct characters in Traditional
-# orthography (e.g. 皇后, 公里, 台灣, 表面, 困難); these always require strict
-# pixel-template proof rather than line-level Traditional context.
-_TRAD_VALID_SIMP_GLYPHS = frozenset("后里干发只台面复系几才么云艺广厂叶合向回困卷克别卜占卤")
+# High-precision non-word homoglyph repairs safe even when full-vocab PP-OCRv5 is active
+PPOCRV5_SAFE_REPAIRS: dict[str, str] = {
+    "什魔": "什麼",
+    "怎魔": "怎麼",
+    "那魔": "那麼",
+    "這魔": "這麼",
+    "什磨": "什麼",
+    "怎磨": "怎麼",
+    "這檬": "這樣",
+    "那檬": "那樣",
+    "怎檬": "怎樣",
+    "老檬子": "老樣子",
+    "這棣": "這樣",
+    "那棣": "那樣",
+    "怎棣": "怎樣",
+    "怎麼瓣": "怎麼辦",
+    "沒間題": "沒問題",
+    "没間題": "沒問題",
+    "没間题": "沒問題",
+    "沒周題": "沒問題",
+    "新台警": "新台幣",
+    "新臺警": "新台幣",
+    "計割": "計劃",
+    "计割": "計劃",
+    "計书": "計劃",
+    "计书": "計劃",
+    "依蕾": "依舊",
+    "告煞": "告終",
+    "告悠": "告終",
+    "活勤": "活動",
+    "喆束": "結束",
+    "牯束": "結束",
+    "實的起": "買的起",
+    "實得起": "買得起",
+    "實不起": "買不起",
+}
+
+_LEGACY_CONTEXT_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![難难知味管軌轨頻频街渠河霸])道是"), "這是"),
+    (re.compile(r"(?<![保護护守護救擁拥愛爱看掩袒庇醫医辯辩維维])護我"), "讓我"),
+    (re.compile(r"(?<![距別别分逃脫脱偏遠远隔流背撤])離([啊呀])"), r"誰\1"),
+)
+
+_WATERMARK_TOKENS = ("jmcom", "jmco", "mcomi", "mcorn", "mcmic", "imcom", "ncmi", "jmcy")
+_WATERMARK_EDGE_RE = re.compile(
+    r"^(?:j?m?c+o+m+i*c*|m?c+o+r?n?i+c*)|(?:j?m?c+o+m+i*c*|c+o+m+i+c*|m+c+o+m+i*)$",
+    re.IGNORECASE,
+)
 
 # ASCII separator artefacts hallucinated by horizontal PP-OCRv3 when reading
 # reassembled vertical CJK tiles with tiny edge/serif remnants.
@@ -535,9 +568,24 @@ def _is_cjk(ch: str) -> bool:
     return "\u3400" <= ch <= "\u9fff"
 
 
-def _normalise_ocr_text(text: str) -> str:
-    for source, target in OCR_REPAIRS.items():
+def _is_watermark_noise(text: str) -> bool:
+    """Detect semi-transparent ``jmcomic`` watermark boxes so they are never processed."""
+    cjk_n = sum(_is_cjk(c) for c in text)
+    ascii_letters = "".join(c.lower() for c in text if c.isascii() and c.isalpha())
+    if len(ascii_letters) < 3:
+        return False
+    if any(tok in ascii_letters for tok in _WATERMARK_TOKENS) and cjk_n <= 1:
+        return True
+    return False
+
+
+def _normalise_ocr_text(text: str, *, full_cjk_vocab: bool = False) -> str:
+    table = PPOCRV5_SAFE_REPAIRS if full_cjk_vocab else OCR_REPAIRS
+    for source, target in table.items():
         text = text.replace(source, target)
+    if not full_cjk_vocab:
+        for pat, repl in _LEGACY_CONTEXT_REPAIRS:
+            text = pat.sub(repl, text)
     return text
 
 
@@ -658,32 +706,33 @@ def _mask_similarity_to_char(sub_mask: np.ndarray, font_path: str, ch: str) -> f
     return float(np.sum((blurred / norm) * tmpl))
 
 
-def _radical_trad_margin(sub_mask: np.ndarray, font_path: str, trad_ch: str, simp_ch: str) -> float:
-    """Compare observed glyph pixels against Traditional vs Simplified specifically on
-    their differing radical region (so shared phonetic components like 身+寸 in 謝/谢
-    do not dilute the radical difference)."""
+def _complement_trad_error(sub_mask: np.ndarray, font_path: str, trad_ch: str, simp_ch: str) -> float:
+    """Measure MSE on the SHARED (non-differing) region of ``trad_ch`` and ``simp_ch``.
+
+    Prevents false overwrites such as ``嗎 (口+馬)`` misread as ``妈 (女+马)`` or
+    ``託 (言+仛)`` misread as ``记 (讠+己)``: even if the radical side matches, a
+    mismatch on the shared phonetic/semantic side produces a large complement error.
+    """
     ys, xs = np.where(sub_mask > 0)
     if ys.size < 8:
-        return -1.0
+        return 1.0
     crop = sub_mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     ch_h, ch_w = crop.shape[:2]
     if ch_h < 6 or ch_w < 6 or max(ch_h, ch_w) > min(ch_h, ch_w) * 2.2:
-        return -1.0
+        return 1.0
     resized = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
     blurred = cv2.GaussianBlur(resized, (3, 3), 0.85)
     peak = float(blurred.max())
     if peak <= 1e-6:
-        return -1.0
+        return 1.0
     obs = blurred / peak
     t_unit = _glyph_template_24_unit(font_path, trad_ch)
     s_unit = _glyph_template_24_unit(font_path, simp_ch)
-    weights = np.abs(t_unit - s_unit)
-    w_sum = float(weights.sum())
+    comp_w = np.maximum(0.0, 1.0 - np.abs(t_unit - s_unit) * 1.6) * np.maximum(t_unit, obs)
+    w_sum = float(comp_w.sum())
     if w_sum <= 1.0:
-        return -1.0
-    err_t = float(np.sum(weights * np.square(obs - t_unit))) / w_sum
-    err_s = float(np.sum(weights * np.square(obs - s_unit))) / w_sum
-    return err_s - err_t
+        return 0.0
+    return float(np.sum(comp_w * np.square(obs - t_unit))) / w_sum
 
 
 @dataclass
@@ -717,6 +766,7 @@ class Detection:
     char_spans: tuple[tuple[int, int], ...] | None = None
     char_page_xs: tuple[float, ...] | None = None
     char_page_ys: tuple[float, ...] | None = None
+    char_confs: tuple[float, ...] | None = None
 
 
 def _coerce_polygon(value: Any) -> tuple[tuple[float, float], ...] | None:
@@ -1187,10 +1237,18 @@ def _reassemble_vertical_crop_upright(
     else:
         bg_tuple = tuple(int(v) for v in bg)
 
-    core_w = float(int(xs[-1]) - int(xs[0]) + 1)
+    # Measure per-row active ink width (80th percentile) rather than column-wide envelope
+    # (xs[-1] - xs[0]) so slight column tilt never inflates single-glyph reference size!
+    active_rows = np.where(ink.sum(axis=1) > 0)[0]
+    row_widths: list[int] = []
+    for ry in active_rows[:: max(1, len(active_rows) // 48)]:
+        rxs = np.where(ink[ry] > 0)[0]
+        if rxs.size >= 2:
+            row_widths.append(int(rxs[-1] - rxs[0] + 1))
+    core_w = float(np.percentile(row_widths, 82)) if len(row_widths) >= 4 else float(int(xs[-1]) - int(xs[0]) + 1)
     x0 = max(0, int(xs[0]) - 2)
     x1 = min(cw, int(xs[-1]) + 3)
-    char_w = max(10.0, core_w)
+    char_w = max(10.0, min(float(int(xs[-1]) - int(xs[0]) + 1), core_w * 1.05))
     spans = _project_char_spans(ink[:, x0:x1], "vertical", char_w)
     if not spans:
         return None
@@ -1257,34 +1315,65 @@ def _map_strip_xs_to_page_ys(
     return tuple(mapped)
 
 
-def _strip_text_and_xs(text: str, xs: tuple[float, ...], is_vertical: bool = False) -> tuple[str, tuple[float, ...]]:
-    """Strip OCR whitespace & vertical tile-seam separator noise while keeping X coords aligned."""
+def _strip_text_coords_confs(
+    text: str,
+    xs: tuple[float, ...],
+    confs: tuple[float, ...],
+    *,
+    is_vertical: bool = False,
+) -> tuple[str, tuple[float, ...], tuple[float, ...]]:
+    """Strip whitespace, vertical seam noise, and trailing/leading ``jmcomic`` watermark
+    fragments while keeping character coordinates and confidences 1-to-1 aligned."""
     if not text:
-        return "", ()
-    if len(xs) != len(text):
-        cleaned = text.strip()
-        if is_vertical and any(_is_cjk(c) for c in cleaned):
-            cleaned = "".join(c for c in cleaned if c not in _VERTICAL_HALLUCINATED_SEPARATORS and not c.isspace())
-        return cleaned, ()
+        return "", (), ()
+    n = len(text)
+    has_xs = len(xs) == n
+    has_cs = len(confs) == n
+    xs_in = xs if has_xs else (0.0,) * n
+    cs_in = confs if has_cs else (1.0,) * n
+
     has_latin = any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in text)
     has_cjk = any(_is_cjk(ch) for ch in text)
     if is_vertical:
-        pairs = [
-            (ch, x)
-            for ch, x in zip(text, xs)
+        triples = [
+            (ch, x, c)
+            for ch, x, c in zip(text, xs_in, cs_in)
             if not ch.isspace() and not (has_cjk and ch in _VERTICAL_HALLUCINATED_SEPARATORS)
         ]
     elif not has_latin:
-        pairs = [(ch, x) for ch, x in zip(text, xs) if not ch.isspace()]
+        triples = [(ch, x, c) for ch, x, c in zip(text, xs_in, cs_in) if not ch.isspace()]
     else:
-        pairs = list(zip(text, xs))
-        while pairs and pairs[0][0].isspace():
-            pairs.pop(0)
-        while pairs and pairs[-1][0].isspace():
-            pairs.pop()
-    if not pairs:
-        return "", ()
-    return "".join(ch for ch, _ in pairs), tuple(x for _, x in pairs)
+        triples = list(zip(text, xs_in, cs_in))
+        while triples and triples[0][0].isspace():
+            triples.pop(0)
+        while triples and triples[-1][0].isspace():
+            triples.pop()
+    if not triples:
+        return "", (), ()
+
+    # Strip glued leading/trailing ASCII watermark fragments (e.g. "理事長孫女comi" -> "理事長孫女")
+    cur_str = "".join(t[0] for t in triples)
+    if any(_is_cjk(c) for c in cur_str):
+        m_tail = re.search(
+            r"(?:j?m?c+o+m*i*c*|c+o+m+i*c*|m+c+o+m*i*|m+c+o+r+n+i*c*)$", cur_str, re.IGNORECASE
+        )
+        if m_tail and m_tail.start() >= 1 and len(m_tail.group(0)) >= 3:
+            triples = triples[: m_tail.start()]
+            cur_str = cur_str[: m_tail.start()]
+        m_head = re.match(r"^(?:j?m?c+o+m+i*c*|m+c+o+m+i*|m+c+o+r+n+i*c*)", cur_str, re.IGNORECASE)
+        if m_head and m_head.end() < len(cur_str) and len(m_head.group(0)) >= 3:
+            triples = triples[m_head.end() :]
+        while triples and triples[0][0].isspace():
+            triples.pop(0)
+        while triples and triples[-1][0].isspace():
+            triples.pop()
+    if not triples:
+        return "", (), ()
+
+    out_txt = "".join(t[0] for t in triples)
+    out_xs = tuple(t[1] for t in triples) if has_xs else ()
+    out_cs = tuple(t[2] for t in triples) if has_cs else ()
+    return out_txt, out_xs, out_cs
 
 
 def _align_char_xs_to_span_indices(
@@ -1341,8 +1430,8 @@ def _align_char_xs_to_spans(
 
 def _recognize_with_ctc_positions(
     recognizer: Any, img_list: list[np.ndarray]
-) -> list[tuple[str, float, tuple[float, ...]]]:
-    """Run batch CTC recognition while also extracting per-character X centers."""
+) -> list[tuple[str, float, tuple[float, ...], tuple[float, ...]]]:
+    """Run batch CTC recognition while extracting per-character X centers and token confidences."""
     if not img_list:
         return []
     resize_fn = getattr(recognizer, "resize_norm_img", None)
@@ -1359,7 +1448,7 @@ def _recognize_with_ctc_positions(
         and callable(get_ignored)
     ):
         raw_res, _ = recognizer(img_list)
-        return [(str(r[0] or ""), float(r[1] or 0.0), ()) for r in raw_res]
+        return [(str(r[0] or ""), float(r[1] or 0.0), (), ()) for r in raw_res]
 
     img_height = int(rec_shape[1])
     ignored_set = set(get_ignored())
@@ -1367,7 +1456,7 @@ def _recognize_with_ctc_positions(
     width_list = [img.shape[1] / float(max(1, img.shape[0])) for img in img_list]
     indices = np.argsort(np.asarray(width_list))
     img_num = len(img_list)
-    results: list[tuple[str, float, tuple[float, ...]]] = [("", 0.0, ())] * img_num
+    results: list[tuple[str, float, tuple[float, ...], tuple[float, ...]]] = [("", 0.0, (), ())] * img_num
 
     for beg in range(0, img_num, batch_num):
         end = min(img_num, beg + batch_num)
@@ -1398,6 +1487,7 @@ def _recognize_with_ctc_positions(
             ow = orig_ws[rno]
             chars: list[str] = []
             confs: list[float] = []
+            char_confs: list[float] = []
             xs: list[float] = []
             for t in range(total_t):
                 tok = int(seq_idx[t])
@@ -1412,13 +1502,15 @@ def _recognize_with_ctc_positions(
                     continue
                 norm_x = ((t + 0.5) / float(total_t)) * float(norm_w)
                 crop_x = min(ow, max(0.0, (norm_x / rw) * ow))
+                prob_t = float(seq_prob[t])
                 for ch in token_str:
                     chars.append(ch)
                     xs.append(crop_x)
-                confs.append(float(seq_prob[t]))
+                    char_confs.append(prob_t)
+                confs.append(prob_t)
             text = "".join(chars)
             score = float(np.mean(confs + [1e-50]))
-            results[int(indices[beg + rno])] = (text, score, tuple(xs))
+            results[int(indices[beg + rno])] = (text, score, tuple(xs), tuple(char_confs))
     return results
 
 
@@ -1868,7 +1960,9 @@ def _redraw_changed_glyphs(
     char_spans: tuple[tuple[int, int], ...] | None = None,
     char_page_xs: tuple[float, ...] | None = None,
     char_page_ys: tuple[float, ...] | None = None,
+    char_confs: tuple[float, ...] | None = None,
     page_has_traditional: bool = False,
+    full_cjk_vocab: bool = False,
 ) -> tuple[int, int, int]:
     """Erase and redraw ONLY changed Traditional->Simplified characters.
 
@@ -1975,15 +2069,29 @@ def _redraw_changed_glyphs(
                 )
 
     tasks: list[tuple[int, int, str]] = []
+    gated_low_conf = 0
+    has_char_confs = char_confs is not None and len(char_confs) == len(target_text)
+    min_char_conf = 0.65 if full_cjk_vocab else 0.46
+    tmpl_font = str(font_path)
+
     if char_local_spans is not None and len(char_local_spans) == len(target_text):
         for idx in direct_changed:
             sa, sb = char_local_spans[idx]
+            if has_char_confs and char_confs[idx] < min_char_conf:  # type: ignore[index]
+                gated_low_conf += 1
+                continue
+            # When token confidence is moderate (< 0.82), verify observed pixels are not
+            # completely incompatible with the recognized Traditional character.
+            if has_char_confs and char_confs[idx] < 0.82 and (sb - sa) >= 10:  # type: ignore[index]
+                sub_m = ink_mask[sa:sb, :] if orientation == "vertical" else ink_mask[:, sa:sb]
+                if _mask_similarity_to_char(sub_m, tmpl_font, source_text[idx]) < 0.28:
+                    gated_low_conf += 1
+                    continue
             tasks.append((sa, sb, target_text[idx]))
 
-        if has_potential_hidden_trad:
-            tmpl_font = str(font_path)
-            line_has_trad = bool(direct_changed) or page_has_traditional
-            pending_soft: list[tuple[int, int, str]] = []
+        # Strict full-glyph + shared-complement verification for cases where OCR emitted a
+        # Simplified token directly (never allows partial-radical false matches like 嗎->妈 or 託->记).
+        if has_potential_hidden_trad and (not full_cjk_vocab or bool(direct_changed) or page_has_traditional):
             for idx, tc in enumerate(target_text):
                 if idx in direct_changed_set:
                     continue
@@ -1991,35 +2099,35 @@ def _redraw_changed_glyphs(
                 if not trad_cands:
                     continue
                 sa, sb = char_local_spans[idx]
-                if sb - sa < 5:
+                if sb - sa < 6:
                     continue
                 sub_m = ink_mask[sa:sb, :] if orientation == "vertical" else ink_mask[:, sa:sb]
                 sim_simp = _mask_similarity_to_char(sub_m, tmpl_font, tc)
-                sim_trad = max(_mask_similarity_to_char(sub_m, tmpl_font, tr) for tr in trad_cands)
-                rad_margin = max(_radical_trad_margin(sub_m, tmpl_font, tr, tc) for tr in trad_cands)
-                diff = sim_trad - sim_simp
-                is_strict_simp_only = tc not in _TRAD_VALID_SIMP_GLYPHS
-                if (sim_trad >= 0.72 and diff >= 0.045) or (sim_trad >= 0.68 and rad_margin >= 0.065):
+                best_tr = ""
+                best_sim = 0.0
+                for tr in trad_cands:
+                    s_tr = _mask_similarity_to_char(sub_m, tmpl_font, tr)
+                    if s_tr > best_sim:
+                        best_sim = s_tr
+                        best_tr = tr
+                if not best_tr:
+                    continue
+                diff = best_sim - sim_simp
+                comp_err = _complement_trad_error(sub_m, tmpl_font, best_tr, tc)
+                if best_sim >= 0.78 and diff >= 0.052 and comp_err <= 0.105:
                     tasks.append((sa, sb, tc))
-                    line_has_trad = True
-                elif (sim_trad >= 0.67 and diff >= 0.018) or (sim_trad >= 0.64 and rad_margin >= 0.035):
-                    pending_soft.append((sa, sb, tc))
-                elif is_strict_simp_only and sim_trad >= 0.56 and rad_margin >= -0.012:
-                    # Unambiguous Simplified-only token (e.g. 谢/话/来/爱) emitted by PP-OCRv3
-                    # inside a confirmed Traditional line/page.
-                    pending_soft.append((sa, sb, tc))
-            if line_has_trad and pending_soft:
-                tasks.extend(pending_soft)
 
-    # Contextual OOV bigram + 24x24 template verification for spans blanked by PP-OCRv3
+    # Contextual OOV bigram recovery is ONLY needed for legacy 6,625-char PP-OCRv3;
+    # PP-OCRv5 natively covers 99.92% of Traditional Chinese characters.
     if (
-        converter is not None
+        not full_cjk_vocab
+        and converter is not None
         and matched_span_indices is not None
         and len(spans) > len(source_text)
         and len(matched_span_indices) == len(source_text)
     ):
         span_to_char_idx = {sp_i: ch_i for ch_i, sp_i in enumerate(matched_span_indices)}
-        tmpl_font = str(fonts["medium"])
+        oov_font = str(fonts["medium"])
         for sp_i, (sa, sb) in enumerate(spans):
             if sp_i in span_to_char_idx:
                 continue
@@ -2043,20 +2151,20 @@ def _redraw_changed_glyphs(
             best_cand = ""
             best_sim = 0.0
             for cand_ch in cand_set:
-                sim = _mask_similarity_to_char(sub_m, tmpl_font, cand_ch)
+                sim = _mask_similarity_to_char(sub_m, oov_font, cand_ch)
                 if sim > best_sim:
                     best_sim = sim
                     best_cand = cand_ch
-            if best_cand and best_sim >= 0.52:
+            if best_cand and best_sim >= 0.58:
                 simp_ch = converter.convert(best_cand)
                 if len(simp_ch) == 1 and simp_ch != best_cand and _is_cjk(simp_ch):
                     tasks.append((sa, sb, simp_ch))
 
-    total_candidates = len(direct_changed) + max(0, len(tasks) - len(direct_changed))
+    total_candidates = len(direct_changed) + max(0, len(tasks) - (len(direct_changed) - gated_low_conf))
     if not tasks:
         return len(direct_changed), 0, len(direct_changed)
 
-    skipped = 0
+    skipped = gated_low_conf
     pad = 5 + outline_w
     xa, ya = max(0, bx0 - pad), max(0, by0 - pad)
     xb, yb = min(w, bx1 + pad), min(h, by1 + pad)
@@ -2267,8 +2375,49 @@ def _prepare_small_or_inverted_rec_crop(crop_bgr: np.ndarray) -> tuple[np.ndarra
     return None, 1.0
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_ppocrv5_models() -> tuple[str | None, str | None]:
+    """Locate optional read-only mounted PP-OCRv5 ONNX weights and verify integrity."""
+    env_det = os.getenv("TRANSLATION_DET_MODEL_PATH", "").strip()
+    env_rec = os.getenv("TRANSLATION_REC_MODEL_PATH", "").strip()
+    skip_hash = os.getenv("TRANSLATION_SKIP_MODEL_HASH_CHECK", "0").lower() in {"1", "true", "yes"}
+
+    if env_det or env_rec:
+        det_p = Path(env_det) if env_det and Path(env_det).is_file() else None
+        rec_p = Path(env_rec) if env_rec and Path(env_rec).is_file() else None
+        return (str(det_p) if det_p else None), (str(rec_p) if rec_p else None)
+
+    search_dirs = (
+        Path("/app/models/ppocrv5"),
+        Path("/home/shixian/project/jm-web/shared/models/ppocrv5"),
+    )
+    for d in search_dirs:
+        det_c = d / PPOCRV5_DET_FILENAME
+        rec_c = d / PPOCRV5_REC_FILENAME
+        if rec_c.is_file():
+            if not skip_hash and _sha256_file(rec_c) != PPOCRV5_REC_SHA256:
+                raise RuntimeError(f"PP-OCRv5 识别模型 SHA-256 校验失败: {rec_c}")
+            det_str: str | None = None
+            if det_c.is_file():
+                if not skip_hash and _sha256_file(det_c) != PPOCRV5_DET_SHA256:
+                    raise RuntimeError(f"PP-OCRv5 检测模型 SHA-256 校验失败: {det_c}")
+                det_str = str(det_c)
+            return det_str, str(rec_c)
+    return None, None
+
+
 class TranslationPipeline:
-    """Thread-safe v4 fusion pipeline with vertical isolation and Laplace clean-plate inpainting."""
+    """Thread-safe v5 pipeline powered by PP-OCRv5 full-CJK recognition and Laplace restoration."""
 
     def __init__(
         self,
@@ -2277,7 +2426,7 @@ class TranslationPipeline:
         max_pixels: int = 20_000_000,
         webp_quality: int = 95,
         webp_method: int | None = None,
-        ocr_score_threshold: float = 0.40,
+        ocr_score_threshold: float = 0.45,
     ) -> None:
         self.target_lang = target_lang
         self.max_pixels = max_pixels
@@ -2297,6 +2446,7 @@ class TranslationPipeline:
         self.font_path = resolve_font()
         self.font_family = resolve_font_family(self.font_path)
         self._ocr: Any = None
+        self._full_cjk_vocab: bool = False
         self._ocr_init_lock = threading.Lock()
         self._ocr_call_lock = threading.Lock()
         self._ocr_serial = os.getenv("TRANSLATION_OCR_SERIAL", "1").lower() not in {"0", "false", "no"}
@@ -2317,20 +2467,27 @@ class TranslationPipeline:
             raise RuntimeError(f"RapidOCR 不可用: {_RAPIDOCR_IMPORT_ERROR}")
         with self._ocr_init_lock:
             if self._ocr is None:
-                LOG.info("loading RapidOCR model (ort_threads=%d)", self._ort_threads)
+                det_path, rec_path = _resolve_ppocrv5_models()
                 use_cuda = os.getenv("TRANSLATION_USE_CUDA", "0").lower() in {"1", "true", "yes"}
+                kwargs: dict[str, Any] = {}
+                if det_path:
+                    kwargs["det_model_path"] = det_path
+                if rec_path:
+                    kwargs["rec_model_path"] = rec_path
                 if use_cuda:
-                    ocr = RapidOCR(
-                        det_model_path="",
-                        cls_model_path="",
-                        rec_model_path="",
-                        det_use_cuda=True,
-                        cls_use_cuda=True,
-                        rec_use_cuda=True,
-                    )
-                else:
-                    ocr = RapidOCR()
+                    kwargs.update({"det_use_cuda": True, "cls_use_cuda": True, "rec_use_cuda": True})
+                LOG.info(
+                    "loading RapidOCR model (ort_threads=%d, custom_det=%s, custom_rec=%s)",
+                    self._ort_threads,
+                    bool(det_path),
+                    bool(rec_path),
+                )
+                ocr = RapidOCR(**kwargs)
+                if not use_cuda:
                     _configure_ort_threads(ocr, self._ort_threads)
+                rec_op = getattr(getattr(ocr, "text_recognizer", None), "postprocess_op", None)
+                vocab = getattr(rec_op, "character", None)
+                self._full_cjk_vocab = bool(vocab is not None and len(vocab) >= 12000)
                 self._ocr = ocr
         return self._ocr
 
@@ -2388,11 +2545,12 @@ class TranslationPipeline:
         if getattr(ocr, "use_angle_cls", False) and callable(angle_cls):
             default_crops, _, _ = angle_cls(default_crops)
 
-        # Keep default_crops at indices 0..len(dt_boxes)-1 so base indices never shift
+        # Single-pass primary crops per box (padded horizontal or upright vertical) to avoid
+        # 2x redundant ONNX recognition calls; only append extra enhanced crops for inverted/tiny boxes.
         rec_inputs: list[np.ndarray] = list(default_crops)
-        horiz_pad_map: dict[int, tuple[int, int, float]] = {}
+        horiz_direct_ex0: dict[int, int] = {}
         horiz_enh_map: dict[int, tuple[int, int, float]] = {}
-        vertical_alt_map: dict[int, tuple[int, list[tuple[float, float]], list[tuple[int, int]]]] = {}
+        vertical_inplace_map: dict[int, tuple[list[tuple[float, float]], list[tuple[int, int]]]] = {}
 
         for idx, box in enumerate(dt_boxes):
             poly = _coerce_polygon(box)
@@ -2401,21 +2559,20 @@ class TranslationPipeline:
             orient = _orientation(poly)
             bx0, by0, bx1, by1 = _poly_bounds(poly, tw, th, pad=0)
             bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
-            if orient == "horizontal" and bh <= max(92, int(min(tw, th) * 0.16)):
-                px = max(7, int(round(bh * 0.25)))
+            if orient == "horizontal" and bh <= max(96, int(min(tw, th) * 0.17)):
+                px = max(6, int(round(bh * 0.24)))
                 py = max(3, int(round(bh * 0.12)))
                 ex0, ey0 = max(0, bx0 - px), max(0, by0 - py)
                 ex1, ey1 = min(tw, bx1 + px), min(th, by1 + py)
                 pad_crop = tile_bgr[ey0:ey1, ex0:ex1]
-                if (ex1 - ex0) > bw + 2:
-                    horiz_pad_map[idx] = (len(rec_inputs), ex0, 1.0)
-                    rec_inputs.append(pad_crop)
-                enh_crop, enh_scale = _prepare_small_or_inverted_rec_crop(pad_crop)
-                if enh_crop is not None:
-                    horiz_enh_map[idx] = (len(rec_inputs), ex0, enh_scale)
-                    rec_inputs.append(enh_crop)
-            if orient == "vertical" or (bh >= bw * 0.88 and bw <= 110):
-                # Do not expand X outward beyond trimmed vertical boundaries!
+                if pad_crop.shape[0] >= 8 and pad_crop.shape[1] >= 8:
+                    rec_inputs[idx] = pad_crop
+                    horiz_direct_ex0[idx] = ex0
+                    enh_crop, enh_scale = _prepare_small_or_inverted_rec_crop(pad_crop)
+                    if enh_crop is not None:
+                        horiz_enh_map[idx] = (len(rec_inputs), ex0, enh_scale)
+                        rec_inputs.append(enh_crop)
+            elif orient == "vertical" or (bh >= bw * 0.88 and bw <= 110):
                 vy0 = max(0, by0 - max(4, int(round(bw * 0.16))))
                 vy1 = min(th, by1 + max(4, int(round(bw * 0.16))))
                 vx0 = max(0, bx0 - 1)
@@ -2423,8 +2580,8 @@ class TranslationPipeline:
                 reassembled = _reassemble_vertical_crop_upright(tile_rgb[vy0:vy1, vx0:vx1], page_y0=vy0)
                 if reassembled is not None:
                     strip_rgb, tile_x_ranges, page_y_spans = reassembled
-                    vertical_alt_map[idx] = (len(rec_inputs), tile_x_ranges, page_y_spans)
-                    rec_inputs.append(cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2BGR))
+                    rec_inputs[idx] = cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2BGR)
+                    vertical_inplace_map[idx] = (tile_x_ranges, page_y_spans)
 
         rec_res = _recognize_with_ctc_positions(recognizer, rec_inputs)
         detections: list[Detection] = []
@@ -2434,65 +2591,66 @@ class TranslationPipeline:
                 continue
             orient = _orientation(poly)
             bx0, _, bx1, _ = _poly_bounds(poly, tw, th, pad=0)
-            dc_w = float(max(1, default_crops[idx].shape[1]))
-            poly_w = float(max(1, bx1 - bx0))
 
-            base_raw, base_sc, base_raw_xs = rec_res[idx]
-            base_txt, base_xs = _strip_text_and_xs(base_raw, base_raw_xs, is_vertical=(orient == "vertical"))
-            best_txt, best_sc = base_txt, base_sc
-            best_spans: tuple[tuple[int, int], ...] | None = None
-            best_page_xs: tuple[float, ...] | None = (
-                tuple(float(bx0) + (x / dc_w) * poly_w for x in base_xs)
-                if orient == "horizontal" and base_xs and len(base_xs) == len(base_txt)
-                else None
+            base_raw, base_sc, base_raw_xs, base_raw_cs = rec_res[idx]
+            is_vert_rec = idx in vertical_inplace_map or orient == "vertical"
+            best_txt, best_xs, best_cs = _strip_text_coords_confs(
+                base_raw, base_raw_xs, base_raw_cs, is_vertical=is_vert_rec
             )
+            best_sc = base_sc
+            best_spans: tuple[tuple[int, int], ...] | None = None
+            best_page_xs: tuple[float, ...] | None = None
             best_page_ys: tuple[float, ...] | None = None
 
-            for cand_info in (horiz_pad_map.get(idx), horiz_enh_map.get(idx)):
-                if cand_info is None:
-                    continue
-                c_pos, ex0, c_scale = cand_info
-                if c_pos >= len(rec_res):
-                    continue
-                c_raw, c_sc, c_raw_xs = rec_res[c_pos]
-                c_txt, c_xs = _strip_text_and_xs(c_raw, c_raw_xs, is_vertical=False)
-                base_cjk = sum(_is_cjk(c) for c in best_txt)
-                cand_cjk = sum(_is_cjk(c) for c in c_txt)
-                if (cand_cjk > base_cjk and c_sc >= max(0.46, best_sc - 0.08)) or (
-                    cand_cjk == base_cjk and cand_cjk >= 1 and c_sc > best_sc + 0.01
-                ):
-                    best_txt, best_sc = c_txt, c_sc
-                    best_page_xs = (
-                        tuple(float(ex0) + (x / c_scale) for x in c_xs)
-                        if c_xs and len(c_xs) == len(c_txt)
-                        else None
-                    )
+            if idx in vertical_inplace_map:
+                tile_x_ranges, page_y_spans = vertical_inplace_map[idx]
+                best_spans = _align_char_xs_to_spans(best_xs, tile_x_ranges, page_y_spans)
+                best_page_ys = (
+                    _map_strip_xs_to_page_ys(best_xs, tile_x_ranges, page_y_spans)
+                    if best_xs and len(best_xs) == len(best_txt)
+                    else None
+                )
+            elif orient == "horizontal":
+                if idx in horiz_direct_ex0 and best_xs and len(best_xs) == len(best_txt):
+                    ex0_base = float(horiz_direct_ex0[idx])
+                    best_page_xs = tuple(ex0_base + x for x in best_xs)
+                elif best_xs and len(best_xs) == len(best_txt):
+                    dc_w = float(max(1, default_crops[idx].shape[1]))
+                    poly_w = float(max(1, bx1 - bx0))
+                    best_page_xs = tuple(float(bx0) + (x / dc_w) * poly_w for x in best_xs)
 
-            alt_info = vertical_alt_map.get(idx)
-            if alt_info is not None:
-                alt_pos, tile_x_ranges, page_y_spans = alt_info
-                if alt_pos < len(rec_res):
-                    alt_raw, alt_sc, alt_raw_xs = rec_res[alt_pos]
-                    alt_txt, alt_xs = _strip_text_and_xs(alt_raw, alt_raw_xs, is_vertical=True)
-                    cur_cjk = sum(_is_cjk(c) for c in best_txt)
-                    alt_cjk = sum(_is_cjk(c) for c in alt_txt)
-                    use_upright = (
-                        (alt_cjk >= 1 and alt_sc >= 0.34 and alt_cjk >= max(1, cur_cjk - 1))
-                        if orient == "vertical"
-                        else ((alt_cjk > cur_cjk and alt_sc >= 0.42) or (alt_cjk == cur_cjk and alt_sc > best_sc + 0.02))
-                    )
-                    if use_upright:
-                        best_txt, best_sc = alt_txt, alt_sc
-                        best_spans = _align_char_xs_to_spans(alt_xs, tile_x_ranges, page_y_spans)
-                        best_page_ys = (
-                            _map_strip_xs_to_page_ys(alt_xs, tile_x_ranges, page_y_spans)
-                            if alt_xs and len(alt_xs) == len(alt_txt)
-                            else None
+                enh_info = horiz_enh_map.get(idx)
+                if enh_info is not None:
+                    c_pos, ex0, c_scale = enh_info
+                    if c_pos < len(rec_res):
+                        c_raw, c_sc, c_raw_xs, c_raw_cs = rec_res[c_pos]
+                        c_txt, c_xs, c_cs = _strip_text_coords_confs(
+                            c_raw, c_raw_xs, c_raw_cs, is_vertical=False
                         )
-                        best_page_xs = None
+                        base_cjk = sum(_is_cjk(c) for c in best_txt)
+                        cand_cjk = sum(_is_cjk(c) for c in c_txt)
+                        if (cand_cjk > base_cjk and c_sc >= max(0.48, best_sc - 0.08)) or (
+                            cand_cjk == base_cjk and cand_cjk >= 1 and c_sc > best_sc + 0.015
+                        ):
+                            best_txt, best_sc, best_cs = c_txt, c_sc, c_cs
+                            best_page_xs = (
+                                tuple(float(ex0) + (x / c_scale) for x in c_xs)
+                                if c_xs and len(c_xs) == len(c_txt)
+                                else None
+                            )
 
-            if best_txt and math.isfinite(best_sc) and best_sc >= 0.34:
-                detections.append(Detection(poly, best_txt, best_sc, best_spans, best_page_xs, best_page_ys))
+            if best_txt and not _is_watermark_noise(best_txt) and math.isfinite(best_sc) and best_sc >= 0.36:
+                detections.append(
+                    Detection(
+                        poly,
+                        best_txt,
+                        best_sc,
+                        best_spans,
+                        best_page_xs,
+                        best_page_ys,
+                        best_cs if len(best_cs) == len(best_txt) else None,
+                    )
+                )
         return detections
 
     def _detect(self, arr: np.ndarray) -> list[Detection]:
@@ -2538,7 +2696,15 @@ class TranslationPipeline:
                             else None
                         )
                         collected.append(
-                            Detection(shifted, d.text, d.score, shifted_spans, d.char_page_xs, shifted_ys)
+                            Detection(
+                                shifted,
+                                d.text,
+                                d.score,
+                                shifted_spans,
+                                d.char_page_xs,
+                                shifted_ys,
+                                d.char_confs,
+                            )
                         )
             return _dedupe_detections(collected) if len(slices) > 1 else collected
 
@@ -2548,7 +2714,7 @@ class TranslationPipeline:
         return run_all()
 
     def _translate(self, text: str) -> str:
-        text = _normalise_ocr_text(text)
+        text = _normalise_ocr_text(text, full_cjk_vocab=self._full_cjk_vocab)
         if self._converter is None:
             return text
         return self._converter.convert(text)
@@ -2584,18 +2750,19 @@ class TranslationPipeline:
         max_line_thickness = max(72.0, min(width, height) * 0.115)
         ordered = sorted(detections, key=lambda d: min(point[1] for point in d.polygon))
         page_has_traditional = any(
-            _normalise_ocr_text(d.text.strip()) != self._translate(d.text.strip())
+            _normalise_ocr_text(d.text.strip(), full_cjk_vocab=self._full_cjk_vocab) != self._translate(d.text.strip())
             for d in ordered
             if d.text.strip()
         )
+        base_min_score = max(self.ocr_score_threshold, 0.58 if self._full_cjk_vocab else 0.40)
         for detection in ordered:
             raw = detection.text.strip()
-            if not raw:
+            if not raw or _is_watermark_noise(raw):
                 continue
             if any(ch in raw for ch in ("\ufffd", "\x00")):
                 continue
             cjk_count = sum(_is_cjk(ch) for ch in raw)
-            min_score = max(self.ocr_score_threshold, 0.50) if cjk_count == 1 else self.ocr_score_threshold
+            min_score = max(base_min_score, 0.56) if cjk_count == 1 else base_min_score
             if cjk_count < 1 or len(raw) > 80 or detection.score < min_score:
                 continue
             orientation = _orientation(detection.polygon)
@@ -2608,7 +2775,7 @@ class TranslationPipeline:
                 line_thickness = (np.linalg.norm(p[1] - p[0]) + np.linalg.norm(p[2] - p[3])) / 2.0
             if line_thickness < 10 or line_thickness > max_line_thickness:
                 continue
-            source_text = _normalise_ocr_text(raw)
+            source_text = _normalise_ocr_text(raw, full_cjk_vocab=self._full_cjk_vocab)
             target_text = self._translate(raw)
             if len(source_text) != len(target_text):
                 continue
@@ -2627,7 +2794,9 @@ class TranslationPipeline:
                 char_spans=detection.char_spans if same_len else None,
                 char_page_xs=detection.char_page_xs if same_len else None,
                 char_page_ys=detection.char_page_ys if same_len else None,
+                char_confs=detection.char_confs if same_len else None,
                 page_has_traditional=page_has_traditional,
+                full_cjk_vocab=self._full_cjk_vocab,
             )
             if edited > 0:
                 page_has_traditional = True
