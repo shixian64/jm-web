@@ -1,6 +1,6 @@
 import { apiRequest } from './api.js';
 import { icon } from './icons.js';
-import { h, toast } from './ui.js';
+import { h, toast, limitTextCodePoints } from './ui.js';
 
 const categories = ['问题反馈', '功能建议', '其他'];
 const stamp = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -31,7 +31,7 @@ export function feedbackView(root, params, ctx) {
   const errorText = (el, err) => { if (active()) el.textContent = safeError(err); };
 
   // The send form is opt-in. It never takes focus on page load or exposes reading history.
-  const nickname = h('input', { class: 'input', maxlength: 24, placeholder: '留空则显示为访客', autocomplete: 'off' });
+  const nickname = h('input', { class: 'input', placeholder: '留空则显示为访客', autocomplete: 'off' });
   const category = h('select', { class: 'input', 'aria-label': '反馈类型' }, categories.map(c => h('option', { value: c }, c)));
   category.value = '其他';
   const optionsLabel = h('summary', {}, '昵称与分类（选填）');
@@ -40,16 +40,19 @@ export function feedbackView(root, params, ctx) {
       h('label', {}, '昵称', nickname),
       h('label', {}, '反馈类型', category)));
   function updateOptionsLabel() {
+    if (!nickname.validity.valid) { optionsLabel.textContent = '昵称过长 · 最多 24 个字符'; return; }
     optionsLabel.textContent = nickname.value.trim() || category.value !== '其他'
       ? '昵称与分类 · ' + (nickname.value.trim() || '访客') + ' / ' + category.value
       : '昵称与分类（选填）';
   }
+  limitTextCodePoints(nickname, 24);
+  nickname.addEventListener('invalid', () => { options.open = true; });
   nickname.addEventListener('input', updateOptionsLabel);
   category.addEventListener('change', updateOptionsLabel);
-  const text = h('textarea', { class: 'input', rows: 4, maxlength: 1000, required: true,
+  const text = h('textarea', { class: 'input', rows: 4, required: true,
     placeholder: '遇到了什么问题，或者希望我们改进什么？', id: 'fb-message' });
   const count = h('span', { class: 'fb-count' }, '0 / 1000');
-  text.addEventListener('input', () => { count.textContent = text.value.length + ' / 1000'; });
+  const syncCount = limitTextCodePoints(text, 1000, count);
   const postError = note();
   const send = h('button', { class: 'btn primary', type: 'submit' }, '公开发表');
   const compose = h('form', { class: 'fb-panel fb-compose', id: 'fb-compose', hidden: true },
@@ -80,7 +83,7 @@ export function feedbackView(root, params, ctx) {
     try {
       await req('/feedback', { category: category.value, nickname: nickname.value.trim(), text: text.value.trim() });
       if (!active()) return;
-      text.value = ''; count.textContent = '0 / 1000'; toggleCompose(false); toast('留言已发表');
+      text.value = ''; syncCount(); toggleCompose(false); toast('留言已发表');
       await load(1, 'all');
     } catch (err) { errorText(postError, err); }
     finally { send.disabled = nickname.disabled = category.disabled = text.disabled = false; }
@@ -167,8 +170,9 @@ export function feedbackView(root, params, ctx) {
         finally { busyWrite = false; control.disabled = false; }
       }
       const edit = button(item.reply ? '编辑回复' : '写回复', 'fb-link', () => {
-        const input = h('textarea', { class: 'input', rows: 3, maxlength: 2000, required: true, 'aria-label': '站长公开回复' });
+        const input = h('textarea', { class: 'input', rows: 3, required: true, 'aria-label': '站长公开回复' });
         input.value = item.reply || '';
+        limitTextCodePoints(input, 2000);
         const save = h('button', { class: 'btn sm primary', type: 'submit' }, '保存回复');
         editor.replaceChildren(h('form', { class: 'fb-editor', onsubmit: e => {
           e.preventDefault();

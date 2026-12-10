@@ -52,6 +52,19 @@ export function h(tag, attrs = {}, ...children) {
   return el;
 }
 
+// HTML maxlength counts UTF-16 units; the feedback API validates trimmed Unicode code points.
+export function limitTextCodePoints(field, maximum, counter) {
+  const update = () => {
+    let length = 0;
+    for (const _ of field.value.trim()) length++;
+    field.setCustomValidity(length > maximum ? `最多可填写 ${maximum} 个字符，当前为 ${length} 个。` : '');
+    if (counter) counter.textContent = `${length} / ${maximum}`;
+  };
+  field.addEventListener('input', update);
+  update();
+  return update;
+}
+
 function appendChildren(el, children) {
   for (const c of children.flat(Infinity)) {
     if (c == null || c === false) continue;

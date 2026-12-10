@@ -1,5 +1,5 @@
 // 阅读中的设置面板。仅负责 DOM 与事件转发，阅读状态仍由 reader.js 统一管理。
-import { h } from './ui.js';
+import { h, limitTextCodePoints } from './ui.js';
 import { icon } from './icons.js';
 
 function clamp(value, min, max) {
@@ -206,10 +206,11 @@ export function createReaderSettings(options) {
     if (snap.offline || !snap.total) return;
     const context = { chapterId: String(snap.chapterId), page: snap.current + 1 };
     const text = h('textarea', {
-      class: 'input', rows: 4, maxlength: 1000, required: true,
+      class: 'input', rows: 4, required: true,
       'aria-label': '问题描述', placeholder: '例如：这一页的翻译盖住了原字…',
       style: 'width:100%;resize:vertical',
     });
+    limitTextCodePoints(text, 1000);
     const attach = h('input', { type: 'checkbox', class: 'r-switch', 'aria-label': '附上章节和页码' });
     const status = h('p', { class: 'r-setting-desc', role: 'status', 'aria-live': 'polite' },
       '留言会公开展示，请勿填写联系方式或其他隐私信息。');

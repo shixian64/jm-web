@@ -67,6 +67,17 @@ const crypto = require('node:crypto');
     assert.equal((await post('/feedback', { text: '最后一条允许' }, visitor)).status, 201);
     assert.equal((await post('/feedback', { text: '已限流' }, visitor)).status, 429);
 
+    const limits = new FeedbackBoard(path.join(root, 'unicode-limits'));
+    const pair = '𠮷🙂', full = pair.repeat(500), nick = pair.repeat(12);
+    const accepted = await limits.create({ text: full, nickname: nick });
+    assert.equal(accepted.text, full); assert.equal(accepted.nickname, nick);
+    await limits.manage({ id: accepted.id, action: 'reply', text: full + full });
+    assert.equal((await limits.list('1')).items[0].reply, full + full);
+    for (const body of [{text: full + '字'}, {text:'test', nickname: nick + '字'}]) {
+      assert.throws(() => limits.create(body), /过长/);
+    }
+    assert.throws(() => limits.manage({ id: accepted.id, action: 'reply', text: full + full + '字' }), /过长/);
+
     const isolated = path.join(root, 'unit');
     const board = new FeedbackBoard(isolated);
     for (let i = 0; i < 13; i++) await board.create({ text: 'one ' + i });

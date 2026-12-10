@@ -85,8 +85,20 @@ function jsonResponse(body, status = 200) {
     COMMENT_PAGE_SIZE, imgSrc, chapterImgSrc, commentAvatarSrc, commentContentText,
     commentPageCount, commentPageHasMore, isCommentSpoiler,
   } = await import(apiUrl);
-  const { comicCard, installImageRetry, disposeImageRetries, observeImageRetries } = await import(uiUrl);
+  const { limitTextCodePoints, comicCard, installImageRetry, disposeImageRetries, observeImageRetries } = await import(uiUrl);
   const { commentItem } = await import(viewsUrl);
+  // Browser maxlength would count these as two UTF-16 units each. The API counts code points.
+  for (const max of [24, 1000, 2000]) {
+    const field = new FakeElement('textarea'), counter = new FakeElement('span');
+    field.value = ''; field.setCustomValidity = message => { field.validationMessage = message; };
+    const refresh = limitTextCodePoints(field, max, counter);
+    field.value = '  ' + '𠮷🙂'.repeat(max / 2) + '  '; field.oninput();
+    assert.equal(counter.textContent, max + ' / ' + max); assert.equal(field.validationMessage, '');
+    field.value = field.value.trim() + '字'; field.oninput();
+    assert.notEqual(field.validationMessage, ''); assert.ok(field.value.endsWith('字'));
+    field.value = ''; refresh(); assert.equal(counter.textContent, '0 / ' + max); assert.equal(field.validationMessage, '');
+  }
+
 
   // 列表上游字段异常时，封面地址和卡片渲染都必须退化为安全空值，
   // 不能因对数字/对象调用 startsWith 或把对象直接 append 到 DOM 而中断整页。
