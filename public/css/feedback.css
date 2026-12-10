@@ -2,9 +2,8 @@
 .page.fb-page { max-width: var(--content-narrow); }
 .fb-page [hidden] { display: none !important; }
 .fb-page h1, .fb-page h2, .fb-page h3, .fb-page p { margin: 0; }
-.fb-crumb { font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
-.fb-crumb a { display: inline-flex; align-items: center; gap: 3px; min-height: 36px; }
-.fb-crumb a:hover, .fb-link:hover { color: var(--primary-strong); }
+.fb-crumb { margin-bottom: 2px; }
+.fb-link:hover { color: var(--primary-strong); }
 .fb-heading {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);

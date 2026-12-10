@@ -26,8 +26,8 @@ export function folderEntries(value) {
         result.push([String(item[0]), String(item[1] || `收藏夹 ${item[0]}`)]);
         return;
       }
-      const id = item.folder_id ?? item.id ?? item.fid;
-      const name = item.folder_name ?? item.name ?? item.title;
+      const id = item.folder_id ?? item.id ?? item.fid ?? item.FID;
+      const name = item.folder_name ?? item.name ?? item.fname ?? item.title;
       if (id != null) result.push([String(id), String(name || `收藏夹 ${id}`)]);
     });
   } else if (value && typeof value === 'object') {

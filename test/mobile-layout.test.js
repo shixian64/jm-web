@@ -265,6 +265,48 @@ class FakeClassList {
     }
   }
 
+  // 所有 4 个方向的安全区变量都必须在 :root 定义，防止 padding 简写因未定义变量整条失效归零。
+  for (const dir of ['top', 'right', 'bottom', 'left']) {
+    assertRule(
+      new RegExp(`--safe-${dir}\\s*:\\s*env\\(\\s*safe-area-inset-${dir}`),
+      `:root 必须声明 --safe-${dir} 安全区变量`,
+    );
+  }
+
+  // 静态扫描：除受 .fixed-*-grid 保护的列变量外，全站 CSS 不得引用未声明且无 fallback 的 var(--...)。
+  const definedVars = new Set([...cssWithoutComments.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map((m) => m[1]));
+  const allowedRuntimeVars = new Set(fixedGridContracts.map(([v]) => v));
+  for (const match of cssWithoutComments.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*([,)])/g)) {
+    const [, varName, sep] = match;
+    if (sep === ')' && !definedVars.has(varName) && !allowedRuntimeVars.has(varName)) {
+      assert.fail(`CSS 使用了未声明且无默认值的自定义属性 ${varName}，会导致整条声明在 computed-value 阶段失效`);
+    }
+  }
+
+  // 继续阅读卡片封面角标必须绝对定位在封面内，不得掉出 overflow: hidden 容器；下载危险按钮必须走主题变量保证深色对比度。
+  assertRule(
+    /\.continue-strip\s+\.continue-card\s+\.cover-action\s*\{[^}]*position\s*:\s*absolute/,
+    '继续阅读卡片播放角标必须绝对定位在封面内',
+  );
+  assertRule(
+    /\.download-action\.danger\s*\{[^}]*color\s*:\s*var\(--danger/,
+    '下载中心危险操作按钮必须使用 --danger 主题变量以保证深色背景对比度',
+  );
+
+  // index.html 同时包含浅色与深色 media 的 meta[name="theme-color"]；用户手动指定浅色/深色时必须同步更新全部标签。
+  const lightMeta = { content: '#f5f6f8', setAttribute(k, v) { if (k === 'content') this.content = v; } };
+  const darkMeta = { content: '#0c0e13', setAttribute(k, v) { if (k === 'content') this.content = v; } };
+  global.document.querySelectorAll = (sel) => (sel === 'meta[name="theme-color"]' ? [lightMeta, darkMeta] : []);
+  global.window.matchMedia = () => ({ matches: true }); // 模拟系统深色、应用手动切浅色
+  setting.theme = 'light';
+  applyTheme();
+  assert.strictEqual(lightMeta.content, '#f5f6f8');
+  assert.strictEqual(darkMeta.content, '#f5f6f8', '系统深色但应用强制浅色时，两个 theme-color 标签都必须同步为浅色');
+  setting.theme = 'dark';
+  applyTheme();
+  assert.strictEqual(lightMeta.content, '#0c0e13');
+  assert.strictEqual(darkMeta.content, '#0c0e13', '应用强制深色时，两个 theme-color 标签都必须同步为深色');
+
   delete global.window;
   delete global.document;
   delete global.localStorage;

@@ -87,6 +87,13 @@ function jsonResponse(body, status = 200) {
   } = await import(apiUrl);
   const { limitTextCodePoints, comicCard, installImageRetry, disposeImageRetries, observeImageRetries } = await import(uiUrl);
   const { commentItem } = await import(viewsUrl);
+  const contentActionsUrl = pathToFileURL(path.resolve(__dirname, '..', 'public', 'js', 'content-actions.js')).href;
+  const { folderEntries } = await import(contentActionsUrl);
+  assert.deepStrictEqual(
+    folderEntries([{ FID: 12, fname: '追更夹' }, { folder_id: '34', folder_name: '完结夹' }]),
+    [['0', '默认收藏夹'], ['12', '追更夹'], ['34', '完结夹']],
+    'folderEntries 必须兼容上游 FID/fname 与 folder_id/folder_name 字段',
+  );
   // Browser maxlength would count these as two UTF-16 units each. The API counts code points.
   for (const max of [24, 1000, 2000]) {
     const field = new FakeElement('textarea'), counter = new FakeElement('span');

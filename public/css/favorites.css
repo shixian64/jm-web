@@ -69,10 +69,13 @@
 .favorite-library-head { display:flex; align-items:end; justify-content:space-between; gap:18px; margin:28px 0 15px; }
 .favorite-library-head h2 { margin:0; font-size:18px; line-height:1.2; letter-spacing:-.025em; }
 .favorite-library-meta { display:block; margin-top:5px; color:var(--text-3); font-size:11.5px; }
-.favorite-select-visible { display:inline-flex; align-items:center; gap:6px; padding:5px 0; border:0; background:transparent; color:var(--text-2); cursor:pointer; font-size:11.5px; font-weight:620; }
-.favorite-select-visible:hover { color:var(--primary); }
+.favorite-select-visible { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:5px 9px; margin-right:-6px; border:0; border-radius:9px; background:transparent; color:var(--text-2); cursor:pointer; font-size:12px; font-weight:620; transition:color .16s ease,background-color .16s ease; }
+.favorite-select-visible:hover { color:var(--primary); background:var(--primary-weak); }
 .collect-page .comic-card { position:relative; }
-.favorite-card-check { position:absolute; z-index:5; top:9px; right:9px; width:24px; height:24px; margin:0; border-radius:7px; accent-color:var(--primary); opacity:0; transform:translateY(-3px); cursor:pointer; filter:drop-shadow(0 2px 5px rgba(0,0,0,.26)); transition:opacity .18s ease,transform .18s ease; }
+.favorite-card-check { appearance:none; -webkit-appearance:none; position:absolute; z-index:5; top:9px; right:9px; width:26px; height:26px; margin:0; display:grid; place-items:center; border:1.5px solid rgba(255,255,255,.55); border-radius:8px; background:rgba(11,13,19,.52); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); opacity:0; transform:translateY(-3px); cursor:pointer; box-shadow:0 3px 10px rgba(0,0,0,.28); transition:opacity .18s ease,transform .18s ease,background-color .16s ease,border-color .16s ease; }
+.favorite-card-check::after { content:""; width:6px; height:11px; border:solid #fff; border-width:0 2.2px 2.2px 0; transform:translateY(-1px) rotate(45deg) scale(0); transition:transform .14s ease; }
+.favorite-card-check:checked { border-color:var(--primary); background:var(--primary); }
+.favorite-card-check:checked::after { transform:translateY(-1px) rotate(45deg) scale(1); }
 .collect-page .comic-card:hover .favorite-card-check,.collect-page .comic-card:focus-within .favorite-card-check,.collect-page .comic-card.is-selected .favorite-card-check { opacity:1; transform:none; }
 .collect-page .comic-card.is-selected .cover { border-color:var(--primary); box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 15%,transparent); }
 .collect-page .comic-card.is-selected .cover::after { opacity:1; background:color-mix(in srgb,var(--primary) 13%,rgba(5,7,11,.28)); }
@@ -90,7 +93,7 @@
   .favorite-header { min-height:132px; padding-bottom:24px; }
   .favorite-header-mark { width:74px; height:74px; margin-right:4px; }
   .favorite-folder-row { flex-wrap:wrap; gap:8px; }
-  .favorite-section-label { width:100%; }
+  .favorite-section-label { width:auto; }
   .favorite-folders { order:3; width:100%; flex-basis:100%; }
   .favorite-manage { margin-left:auto; }
   .favorite-sync { margin-left:0; }
@@ -106,7 +109,7 @@
   .favorite-selection-bar { align-items:flex-start; flex-direction:column; padding:11px; }
   .favorite-selection-actions { width:100%; overflow-x:auto; }
   .favorite-selection-actions .btn { flex:none; }
-  .favorite-card-check { opacity:.9; transform:none; }
+  .favorite-card-check { opacity:.92; transform:none; }
 }
 @media (max-width:430px) {
   .collect-page { padding-top:20px; }

@@ -133,7 +133,7 @@ export function feedbackView(root, params, ctx) {
   const section = h('section', { class: 'fb-feed', 'aria-labelledby': 'fb-list-title' },
     h('div', { class: 'fb-feed-head' }, title, caption, segment), list, pager);
   const page = h('div', { class: 'page fb-page' },
-    h('nav', { class: 'fb-crumb', 'aria-label': '返回导航' }, h('a', { href: '#/user' }, icon('chevron-left', 14), '返回我的')),
+    h('nav', { class: 'fb-crumb', 'aria-label': '返回导航' }, h('a', { class: 'subpage-back', href: '#/user' }, icon('chevron-left', 16), h('span', null, '个人中心'))),
     h('header', { class: 'fb-heading' },
       h('div', { class: 'fb-heading-copy' },
         h('h1', null, icon('message-square', 16), '反馈留言板'),

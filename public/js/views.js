@@ -88,13 +88,10 @@ export function homeView(root, ctx) {
       const continueCoverHost = h('div', { class: 'cover' }, continueCover,
         h('span', { class: 'cover-action', 'aria-hidden': 'true' }, icon('play', 14)));
       installImageRetry(continueCover, imgSrc(it), { lazy: true });
-      strip.append(h('div', {
+      strip.append(h('a', {
         class: 'comic-card continue-card',
-        role: 'button',
-        tabindex: '0',
+        href: continueHref,
         'aria-label': `继续阅读${it.name || '漫画'}`,
-        onclick: () => { location.hash = continueHref; },
-        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); location.hash = continueHref; } },
       },
         continueCoverHost,
         h('div', { class: 'card-copy' },
@@ -243,10 +240,14 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   const featuredItems = items.slice(0, 6);
   const slideImages = featuredItems.map((item) => imgSrc(item));
   const slidePosters = [];
+  let suppressSlideOpen = false;
   const slides = featuredItems.map((it, i) => {
     const id = String((it && (it.id ?? it.aid ?? it.AID)) || '');
     const canOpen = /^\d+$/.test(id);
-    const open = () => { if (canOpen) location.hash = `#/album/${id}`; };
+    const open = () => {
+      if (suppressSlideOpen) { suppressSlideOpen = false; return; }
+      if (canOpen) location.hash = `#/album/${id}`;
+    };
     const category = String(it?.category_sub?.title || it?.category?.title || '').trim();
     const author = String(it?.author || '').trim();
     const title = String(it?.name || '精选漫画');
@@ -290,36 +291,90 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
     slide.dataset.backgroundReady = 'true';
   };
   loadSlideBackground(0);
-  const dots = h('div', { class: 'dots' }, slides.map((_, i) => h('i', { class: i === 0 ? 'on' : '' })));
+  const dotButtons = slides.map((_, i) => h('button', {
+    class: 'swiper-dot' + (i === 0 ? ' on' : ''),
+    type: 'button',
+    'aria-label': `切换到第 ${i + 1} 张推荐`,
+    'aria-current': i === 0 ? 'true' : 'false',
+  }));
+  const dots = h('div', { class: 'dots' }, dotButtons);
   const prev = h('button', { class: 'swiper-arrow prev', type: 'button', 'aria-label': '上一张精选内容' }, icon('arrow-left', 17));
   const next = h('button', { class: 'swiper-arrow next', type: 'button', 'aria-label': '下一张精选内容' }, icon('arrow-right', 17));
   const controls = h('div', { class: 'swiper-controls' }, prev, dots, next);
   swiper.append(...slides, controls);
   let cur = 0;
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const show = (nextIndex) => {
-    const next = (nextIndex + slides.length) % slides.length;
+    const nextIdx = (nextIndex + slides.length) % slides.length;
     // 目标图先进入加载队列再切换可见态；状态切换后仅预取它的下一张。
-    loadSlideBackground(next);
+    loadSlideBackground(nextIdx);
     slides.forEach((slide, i) => {
-      const active = i === next;
+      const active = i === nextIdx;
       slide.classList.toggle('on', active);
       slide.setAttribute('aria-hidden', String(!active));
       if (slide.getAttribute('role') === 'button') slide.tabIndex = active ? 0 : -1;
       dots.children[i].classList.toggle('on', active);
+      dots.children[i].setAttribute('aria-current', String(active));
     });
-    cur = next;
-    loadSlideBackground((next + 1) % slides.length);
+    cur = nextIdx;
+    loadSlideBackground((nextIdx + 1) % slides.length);
   };
-  prev.addEventListener('click', (e) => { e.stopPropagation(); show(cur - 1); });
-  next.addEventListener('click', (e) => { e.stopPropagation(); show(cur + 1); });
-  dots.querySelectorAll('i').forEach((dot, i) => dot.addEventListener('click', (e) => { e.stopPropagation(); show(i); }));
-  let timer = setInterval(() => show(cur + 1), 5000);
-  const pause = () => { clearInterval(timer); timer = null; };
+  let timer = reducedMotion ? null : setInterval(() => show(cur + 1), 5000);
+  const pause = () => { if (timer != null) clearInterval(timer); timer = null; };
   const resume = () => {
-    if (!timer && !swiper.matches(':hover') && !swiper.contains(document.activeElement)) {
+    if (!reducedMotion && !timer && !swiper.matches(':hover') && !swiper.contains(document.activeElement)) {
       timer = setInterval(() => show(cur + 1), 5000);
     }
   };
+  const resetAutoplay = () => {
+    if (timer != null) {
+      clearInterval(timer);
+      timer = reducedMotion ? null : setInterval(() => show(cur + 1), 5000);
+    }
+  };
+  prev.addEventListener('click', (e) => { e.stopPropagation(); show(cur - 1); resetAutoplay(); });
+  next.addEventListener('click', (e) => { e.stopPropagation(); show(cur + 1); resetAutoplay(); });
+  dotButtons.forEach((dot, i) => dot.addEventListener('click', (e) => { e.stopPropagation(); show(i); resetAutoplay(); }));
+
+  // 触屏左右横滑切换轮播，同时保持纵向页面滚动顺畅
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchDeltaX = 0;
+  let touchDeltaY = 0;
+  let touchTracking = false;
+  const onTouchStart = (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+    touchDeltaX = 0;
+    touchDeltaY = 0;
+    touchTracking = true;
+    pause();
+  };
+  const onTouchMove = (e) => {
+    if (!touchTracking || !e.touches || e.touches.length !== 1) return;
+    touchDeltaX = e.touches[0].clientX - touchStartX;
+    touchDeltaY = e.touches[0].clientY - touchStartY;
+  };
+  const onTouchEnd = () => {
+    if (!touchTracking) return;
+    touchTracking = false;
+    if (Math.abs(touchDeltaX) >= 42 && Math.abs(touchDeltaX) > Math.abs(touchDeltaY) * 1.25) {
+      suppressSlideOpen = true;
+      show(touchDeltaX < 0 ? cur + 1 : cur - 1);
+    }
+    resume();
+  };
+  const onTouchCancel = () => {
+    touchTracking = false;
+    resume();
+  };
+  swiper.addEventListener('touchstart', onTouchStart, { passive: true });
+  swiper.addEventListener('touchmove', onTouchMove, { passive: true });
+  swiper.addEventListener('touchend', onTouchEnd, { passive: true });
+  swiper.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
   swiper.addEventListener('mouseenter', pause);
   swiper.addEventListener('mouseleave', resume);
   swiper.addEventListener('focusin', pause);
@@ -327,6 +382,10 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   swiper.addEventListener('focusout', resumeAfterFocus);
   cleanups.push(() => {
     clearInterval(timer);
+    swiper.removeEventListener('touchstart', onTouchStart);
+    swiper.removeEventListener('touchmove', onTouchMove);
+    swiper.removeEventListener('touchend', onTouchEnd);
+    swiper.removeEventListener('touchcancel', onTouchCancel);
     swiper.removeEventListener('mouseenter', pause);
     swiper.removeEventListener('mouseleave', resume);
     swiper.removeEventListener('focusin', pause);
@@ -442,9 +501,23 @@ export function searchView(root, params, ctx) {
 }
 
 function buildSearchBar(value, onSubmit) {
-  const input = h('input', { class: 'input', placeholder: '搜索漫画 / 作者 / 标签 / ID，可用 -标签 排除', value });
+  const clearBtn = h('button', {
+    class: 'search-input-clear', type: 'button', hidden: !value,
+    title: '清空输入', 'aria-label': '清空输入',
+  }, icon('x', 16));
+  const input = h('input', {
+    class: 'input',
+    placeholder: '搜索漫画 / 作者 / 标签 / ID，可用 -标签 排除',
+    value,
+    oninput: () => { clearBtn.hidden = !input.value; },
+  });
+  clearBtn.addEventListener('click', () => {
+    input.value = '';
+    clearBtn.hidden = true;
+    input.focus();
+  });
   const form = h('form', { class: 'search-form', onsubmit: (e) => { e.preventDefault(); onSubmit(input.value.trim()); } },
-    input,
+    h('div', { class: 'search-input-wrap' }, input, clearBtn),
     h('button', { class: 'btn primary', type: 'submit' }, '搜索'));
   const bar = h('div', { class: 'search-bar' }, form);
   bar.searchInput = input;
@@ -1015,16 +1088,23 @@ export async function albumView(root, id, ctx) {
   if (description) {
     const desc = h('div', { class: 'desc clamp' }, description);
     let expanded = false;
-    const toggle = h('div', {
-      class: 'desc-toggle', role: 'button', tabindex: '0',
+    const toggle = h('button', {
+      class: 'desc-toggle', type: 'button', 'aria-expanded': 'false',
       onclick: () => {
         expanded = !expanded;
         desc.classList.toggle('clamp', !expanded);
         toggle.textContent = expanded ? '收起' : '展开全部';
+        toggle.setAttribute('aria-expanded', String(expanded));
       },
-      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle.click(); } },
     }, '展开全部');
     body.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, '简介'), desc, toggle);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (!expanded && desc.clientHeight > 0 && desc.scrollHeight <= desc.clientHeight + 2) {
+          toggle.hidden = true;
+        }
+      });
+    }
   }
 
   // 标签
@@ -1042,9 +1122,10 @@ export async function albumView(root, id, ctx) {
   if (series.length > 1 || (seriesId && seriesId !== '0')) {
     const selectable = series.filter((chapter) => /^\d+$/.test(String((chapter && chapter.id) || '')));
     const selected = new Set();
+    let reverseOrder = false;
     const selectionText = h('span', { class: 'hint chapter-selection-count', 'aria-live': 'polite' }, '未选择章节');
-    const queueSelected = h('button', { class: 'btn', disabled: true }, icon('inbox', 15), '下载所选');
-    const checkboxes = [];
+    const queueSelected = h('button', { class: 'btn', type: 'button', disabled: true }, icon('inbox', 15), '下载所选');
+    let checkboxes = [];
     const refreshSelection = () => {
       selectionText.textContent = selected.size ? `已选择 ${selected.size} / ${selectable.length} 章` : '未选择章节';
       queueSelected.disabled = selected.size === 0;
@@ -1068,6 +1149,50 @@ export async function albumView(root, id, ctx) {
         if (queueSelected.isConnected) refreshSelection();
       }
     };
+    const chapterList = h('div', { class: 'chapter-list' });
+    const renderChapterRows = () => {
+      checkboxes = [];
+      chapterList.replaceChildren();
+      const entries = series.map((s, i) => ({ s, i }));
+      if (reverseOrder) entries.reverse();
+      entries.forEach(({ s, i }) => {
+        const chapterId = String((s && s.id) || '');
+        const label = chapterName(s, i);
+        const isCurrent = Boolean(localPhotoId && chapterId === localPhotoId);
+        if (!/^\d+$/.test(chapterId)) {
+          chapterList.append(h('span', { class: 'chapter-item', 'aria-disabled': 'true' }, label));
+          return;
+        }
+        const checkbox = h('input', {
+          type: 'checkbox', value: chapterId, checked: selected.has(chapterId),
+          'aria-label': `选择下载 ${label}`,
+          onchange: () => {
+            if (checkbox.checked) selected.add(chapterId); else selected.delete(chapterId);
+            refreshSelection();
+          },
+        });
+        checkboxes.push(checkbox);
+        chapterList.append(h('div', { class: 'chapter-download-row' },
+          h('div', null,
+            h('a', {
+              class: 'chapter-item' + (isCurrent ? ' is-current' : ''),
+              href: `#/read/${chapterId}?aid=${id}`,
+              ...(isCurrent ? { 'aria-current': 'true', title: `上次阅读：${label}` } : {}),
+            }, label)),
+          h('label', { class: 'chapter-download-check', title: '选择离线下载' }, checkbox, h('span', null, '下载'))));
+      });
+    };
+    const sortToggle = series.length > 4
+      ? h('button', {
+        class: 'btn ghost', type: 'button', 'aria-pressed': 'false',
+        onclick: () => {
+          reverseOrder = !reverseOrder;
+          sortToggle.textContent = reverseOrder ? '倒序 ↓' : '正序 ↑';
+          sortToggle.setAttribute('aria-pressed', String(reverseOrder));
+          renderChapterRows();
+        },
+      }, '正序 ↑')
+      : null;
     const selectAll = h('button', { class: 'btn ghost', type: 'button', onclick: () => {
       const allSelected = selected.size === selectable.length;
       selected.clear();
@@ -1078,31 +1203,11 @@ export async function albumView(root, id, ctx) {
     body.append(
       h('div', { class: 'section-title chapter-section-title', style: 'margin-top:16px' },
         h('span', null, `章节 (${series.length})`),
-        h('div', { class: 'chapter-download-tools' }, selectionText, selectAll, queueSelected)),
+        h('div', { class: 'chapter-download-tools' }, selectionText, sortToggle, selectAll, queueSelected)),
       h('div', { class: 'hint chapter-ai-hint' },
         '如服务器已配置 AI，符合条件的章节会在后台自动分析；缺失章节名时使用 AI 生成标题，剧情摘要暂不在界面显示。'),
     );
-    const chapterList = h('div', { class: 'chapter-list' });
-    series.forEach((s, i) => {
-      const chapterId = String((s && s.id) || '');
-      if (!/^\d+$/.test(chapterId)) {
-        chapterList.append(h('span', { class: 'chapter-item', 'aria-disabled': 'true' }, chapterName(s, i)));
-        return;
-      }
-      const checkbox = h('input', {
-        type: 'checkbox', value: chapterId,
-        'aria-label': `选择下载 ${chapterName(s, i)}`,
-        onchange: () => {
-          if (checkbox.checked) selected.add(chapterId); else selected.delete(chapterId);
-          refreshSelection();
-        },
-      });
-      checkboxes.push(checkbox);
-      chapterList.append(h('div', { class: 'chapter-download-row' },
-        h('div', null,
-          h('a', { class: 'chapter-item', href: `#/read/${chapterId}?aid=${id}` }, chapterName(s, i))),
-        h('label', { class: 'chapter-download-check', title: '选择离线下载' }, checkbox, h('span', null, '下载'))));
-    });
+    renderChapterRows();
     body.append(chapterList);
   }
 
@@ -1324,8 +1429,7 @@ export function commentItem(c, options = {}) {
   let likeCount = Number(c.likes) || 0;
   let voted = false;
   const likeBtn = h('button', {
-    type: 'button', class: 'more',
-    style: 'border:0;background:none;color:inherit;padding:2px 4px;display:inline-flex;align-items:center;gap:4px;cursor:pointer',
+    type: 'button', class: 'comment-action-btn',
     disabled: !cid,
     onclick: async () => {
       if (!cid || voted || likeBtn.disabled) return;
@@ -1346,8 +1450,7 @@ export function commentItem(c, options = {}) {
   }, icon('thumbs-up', 13), String(likeCount));
   const replyHost = h('div');
   const replyBtn = h('button', {
-    type: 'button', class: 'more',
-    style: 'border:0;background:none;color:inherit;padding:2px 4px;cursor:pointer',
+    type: 'button', class: 'comment-action-btn',
     disabled: !cid || !aid,
     onclick: () => toggleReplyComposer(replyHost, { aid, cid, nickname: c.nickname || c.username, reload, ctx }),
   }, '回复');

@@ -30,8 +30,8 @@ html[data-theme="dark"] .analytics-page { --an-anon: color-mix(in srgb, var(--pr
 /* 趋势卡 */
 .analytics-trend { padding: 18px 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
 .analytics-chart-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.analytics-chart-switches { display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--bg); }
-.analytics-chart-switch { border: 0; border-radius: 6px; padding: 5px 12px; background: transparent; color: var(--text-2); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.analytics-chart-switches { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--bg); }
+.analytics-chart-switch { min-height: 30px; border: 0; border-radius: 7px; padding: 5px 13px; background: transparent; color: var(--text-2); font-size: 12.5px; cursor: pointer; white-space: nowrap; transition: color .16s ease, background-color .16s ease; }
 .analytics-chart-switch[aria-pressed="true"] { color: var(--text); background: var(--card); box-shadow: 0 1px 3px #0000001a; font-weight: 600; }
 .analytics-chart-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0 26px; }
 .analytics-chart-summary { display: flex; gap: 18px; color: var(--text-2); font-size: 12px; }
@@ -58,7 +58,7 @@ html[data-theme="dark"] .analytics-page { --an-anon: color-mix(in srgb, var(--pr
 .analytics-column-stack { display: flex; flex-direction: column-reverse; width: 56%; max-width: 36px; overflow: hidden; border-radius: 4px 4px 0 0; opacity: .7; transition: opacity .12s; }
 .analytics-column-stack > i { display: block; flex-shrink: 0; }
 .analytics-column.is-selected .analytics-column-stack, .analytics-column:hover .analytics-column-stack { opacity: 1; }
-.analytics-column-value { position: absolute; left: 50%; transform: translate(-50%, -6px); color: var(--text-2); font-size: 11px; white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; }
+.analytics-column-value { position: absolute; z-index: 3; left: 50%; transform: translate(-50%, -6px); padding: 0 3px; border-radius: 4px; background: color-mix(in srgb, var(--card) 86%, transparent); color: var(--text-2); font-size: 11px; line-height: 1.25; white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; }
 .analytics-column.is-selected .analytics-column-value { color: var(--primary); font-weight: 700; }
 .analytics-chart-columns.is-dense { gap: 2px; }
 .analytics-chart-columns.is-dense .analytics-column-stack { width: 72%; max-width: 16px; border-radius: 2px 2px 0 0; }

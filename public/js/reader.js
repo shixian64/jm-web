@@ -989,6 +989,7 @@ export function mountReader(root, photoId, query, options = {}) {
     if (state.destroyed) return;
     const shouldRestoreFocus = !on && document.activeElement && settingsUI.panel.contains(document.activeElement);
     if (on) {
+      if (tutorialEl) dismissTutorial();
       if (drawer.classList.contains('on')) toggleDrawer(false);
       setToolbar(true);
       clearToolbarTimer();
@@ -1078,6 +1079,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
   function setToolbar(on, moveFocus = false) {
     if (state.destroyed) return;
+    if (on && tutorialEl) dismissTutorial();
     container.classList.toggle('toolbar-on', on);
     readerTopbar.inert = !on || drawer.classList.contains('on');
     readerTopbar.setAttribute('aria-hidden', String(!on));
@@ -1105,13 +1107,16 @@ export function mountReader(root, photoId, query, options = {}) {
     drawer.setAttribute('aria-hidden', String(!on));
     drawerBtn.setAttribute('aria-expanded', String(on));
     if (on) {
+      if (tutorialEl) dismissTutorial();
       if (settingsUI.isOpen()) toggleSettings(false);
       setToolbar(true);
       clearToolbarTimer();
       setReaderSurfaceInert(true);
       queueMicrotask(() => {
         if (state.destroyed || !drawer.classList.contains('on')) return;
-        (drawerList.querySelector('.cur') || drawerCloseBtn).focus({ preventScroll: true });
+        const curBtn = drawerList.querySelector('.cur');
+        curBtn?.scrollIntoView?.({ block: 'center', behavior: 'auto' });
+        (curBtn || drawerCloseBtn).focus({ preventScroll: true });
       });
     } else {
       setReaderSurfaceInert(false);
@@ -1129,6 +1134,7 @@ export function mountReader(root, photoId, query, options = {}) {
     compareBtn.inert = on;
     prevBtn.inert = on;
     nextBtn.inert = on;
+    if (tutorialEl) tutorialEl.inert = on;
     readerTopbar.inert = on || !container.classList.contains('toolbar-on');
   }
 
@@ -2603,7 +2609,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
     // 章节尾
     if (state.images.length) {
-      pages.append(h('div', { class: 'r-scroll-footer', style: 'padding:30px 20px 60px;text-align:center;color:#667' },
+      pages.append(h('div', { class: 'r-scroll-footer' },
         h('div', null, '本章完'),
         nextChapterLink(),
       ));
@@ -2632,7 +2638,7 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     if (offline) {
       return h('button', {
-        class: 'btn', type: 'button', style: 'color:#dde;background:#26272e;border-color:#333',
+        class: 'btn r-footer-btn', type: 'button',
         onclick: () => { location.hash = '#/downloads'; },
       }, '返回下载中心');
     }
@@ -2640,7 +2646,7 @@ export function mountReader(root, photoId, query, options = {}) {
       return h('button', { class: 'btn primary', type: 'button', onclick: closeToFavorites }, '返回收藏');
     }
     return state.aid
-      ? h('button', { class: 'btn', type: 'button', style: 'color:#dde;background:#26272e;border-color:#333', onclick: () => { replaceRouteHash(`#/album/${state.aid}`); } }, '返回详情')
+      ? h('button', { class: 'btn r-footer-btn', type: 'button', onclick: () => { replaceRouteHash(`#/album/${state.aid}`); } }, '返回详情')
       : null;
   }
 

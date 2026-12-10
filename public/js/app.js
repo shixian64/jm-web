@@ -71,12 +71,32 @@ const skipLink = h('a', {
 const avatarMini = h('a', {
   id: 'avatar-mini', href: '#/user', dataset: { nav: '#/user' }, title: '个人中心', 'aria-label': '打开我的页面',
 }, icon('user', 16));
+const searchClearBtn = h('button', {
+  class: 'top-search-clear', type: 'button', hidden: true,
+  title: '清空搜索词', 'aria-label': '清空搜索词',
+  onclick: () => {
+    searchInput.value = '';
+    searchClearBtn.hidden = true;
+    searchInput.focus();
+  },
+}, icon('x', 15));
+const syncTopSearchClear = () => {
+  searchClearBtn.hidden = !searchInput.value;
+};
 const searchInput = h('input', {
-  class: 'input', placeholder: '搜索漫画…',
+  class: 'input', placeholder: '搜索漫画…（按 / 快速聚焦）', 'aria-label': '搜索漫画',
+  oninput: syncTopSearchClear,
   onkeydown: (e) => {
     if (e.key === 'Enter') {
       const v = searchInput.value.trim();
       if (v) location.hash = `#/search?q=${encodeURIComponent(v)}&o=mr`;
+    } else if (e.key === 'Escape') {
+      if (searchInput.value) {
+        searchInput.value = '';
+        syncTopSearchClear();
+      } else {
+        searchInput.blur();
+      }
     }
   },
 });
@@ -92,11 +112,15 @@ const topbar = h('div', { id: 'topbar' },
     navLink('#/week', '每周必看'),
     navLink('#/favorites', '收藏'),
   ),
-  h('div', { class: 'top-search' }, h('span', { class: 'search-leading', 'aria-hidden': 'true' }, icon('search', 17)), searchInput),
+  h('div', { class: 'top-search' },
+    h('span', { class: 'search-leading', 'aria-hidden': 'true' }, icon('search', 17)),
+    searchInput,
+    searchClearBtn,
+  ),
   h('div', { class: 'spacer' }),
-  h('button', { class: 'icon-btn mobile-search', title: '搜索', 'aria-label': '打开搜索', onclick: () => { location.hash = '#/search'; } }, icon('search', 19)),
-  h('a', { class: 'icon-btn', href: '#/analytics', title: '数据统计', 'aria-label': '打开数据统计' }, icon('chart', 20)),
-  h('button', { class: 'icon-btn', title: '设置', 'aria-label': '打开设置', onclick: () => { location.hash = '#/settings'; } }, icon('settings', 20)),
+  h('button', { class: 'icon-btn mobile-search', dataset: { topAction: 'search' }, title: '搜索', 'aria-label': '打开搜索', onclick: () => { location.hash = '#/search'; } }, icon('search', 19)),
+  h('a', { class: 'icon-btn', href: '#/analytics', dataset: { topAction: 'analytics' }, title: '数据统计', 'aria-label': '打开数据统计' }, icon('chart', 20)),
+  h('button', { class: 'icon-btn', dataset: { topAction: 'settings' }, title: '设置', 'aria-label': '打开设置', onclick: () => { location.hash = '#/settings'; } }, icon('settings', 20)),
   avatarMini,
 );
 
@@ -387,7 +411,7 @@ function render(navigation = {}) {
         main.replaceChildren(errorBox(routeErrorMessage(e)));
       }
       if (!path.startsWith('/offline/')) trackPage();
-      highlightNav(path);
+      highlightNav(path, search);
       if (!fullScreenView) {
         const shouldRestore = navigation.historyTraversal === true || sameEntryRefresh;
         const savedY = routeScrollPositions.get(currentRouteEntryId);
@@ -402,7 +426,7 @@ function render(navigation = {}) {
       h('div', { class: 'big' }, icon('search', 42)), '页面不存在',
       h('p', null, h('a', { href: '#/', style: 'color:var(--primary)' }, '返回首页'))));
   mountShell();
-  highlightNav(path);
+  highlightNav(path, search);
   currentRouteKey = routeKey;
   currentRouteIsFullScreen = false;
   const controller = new AbortController();
@@ -413,7 +437,11 @@ function render(navigation = {}) {
     { restore: shouldRestore });
 }
 
-function highlightNav(path) {
+function highlightNav(path, searchParams = null) {
+  if (path.startsWith('/search') && searchParams && document.activeElement !== searchInput) {
+    searchInput.value = searchParams.get('q') || '';
+    syncTopSearchClear();
+  }
   const desktopActive = path === '/' ? '#/'
     : path.startsWith('/category') ? '#/category'
     : path.startsWith('/week') ? '#/week'
@@ -427,11 +455,42 @@ function highlightNav(path) {
       || path.startsWith('/extract') || path.startsWith('/cache') || path.startsWith('/feedback') || path.startsWith('/about')) ? '#/user'
     : null;
   document.querySelectorAll('#topbar .nav-links a, #topbar #avatar-mini, #tabbar a').forEach((a) => {
-    const active = desktopActive;
-    const isActive = a.dataset.nav === active;
+    const isActive = a.dataset.nav === desktopActive;
     a.classList.toggle('active', isActive);
     if (isActive) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
+  });
+  const topActionActive = (path.startsWith('/analytics') || path.startsWith('/popular')) ? 'analytics'
+    : path.startsWith('/settings') ? 'settings'
+    : path.startsWith('/search') ? 'search'
+    : '';
+  document.querySelectorAll('#topbar .icon-btn[data-top-action]').forEach((btn) => {
+    const isActive = btn.dataset.topAction === topActionActive;
+    btn.classList.toggle('active', isActive);
+    if (isActive) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+}
+
+function installShellEnhancements() {
+  if (typeof window.matchMedia === 'function') {
+    const schemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    const onScheme = () => { if (setting.theme === 'auto') applyTheme(); };
+    if (typeof schemeMedia.addEventListener === 'function') schemeMedia.addEventListener('change', onScheme);
+    else if (typeof schemeMedia.addListener === 'function') schemeMedia.addListener(onScheme);
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    const tag = String(e.target?.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    if (isLocalAppLocked() || accessGateOpen || currentRouteIsFullScreen
+        || document.body.classList.contains('modal-open')
+        || document.querySelector('.onboarding-overlay')) return;
+    if (searchInput.offsetParent !== null) {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    }
   });
 }
 
@@ -448,6 +507,7 @@ function startApplication() {
   render();
   refreshAvatar();
   installAdvancedRuntime();
+  installShellEnhancements();
   registerOfflineWorker().catch((error) => console.warn('[offline] Service Worker 注册失败:', error.message));
   preloadReaderModules();
 }

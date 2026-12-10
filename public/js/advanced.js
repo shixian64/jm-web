@@ -1619,9 +1619,30 @@ export async function aiView(root, _m, _q, ctx) {
         input,
         h('div', { class: 'ai-composer-actions' }, h('span', { class: 'ai-composer-hint' }, '内容会保存在本地对话记录中'), send, stop))
     )));
+  const onSearchSettingsKeyDown = (event) => {
+    if (event.key === 'Escape' && searchSettingsPanel.open) {
+      event.stopPropagation();
+      searchSettingsPanel.open = false;
+      searchSettingsPanel.querySelector?.('summary')?.focus?.({ preventScroll: true });
+    }
+  };
+  const onSearchSettingsPointerDown = (event) => {
+    if (!searchSettingsPanel.open || !event?.target) return;
+    if (typeof searchSettingsPanel.contains === 'function' && !searchSettingsPanel.contains(event.target)) {
+      searchSettingsPanel.open = false;
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', onSearchSettingsKeyDown, true);
+    document.addEventListener('pointerdown', onSearchSettingsPointerDown);
+  }
   renderAll();
   return () => {
-    if (typeof document !== 'undefined') document.removeEventListener('keydown', onDrawerKeyDown);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', onDrawerKeyDown);
+      document.removeEventListener('keydown', onSearchSettingsKeyDown, true);
+      document.removeEventListener('pointerdown', onSearchSettingsPointerDown);
+    }
     controller?.abort();
   };
 }
@@ -1677,8 +1698,9 @@ export async function networkView(root, _m, _q, ctx, secret = '') {
     const customUrl = h('input', { class: 'input', type: 'url', value: data.customUrl || '', placeholder: 'https://example.com/dns-query' });
     const autoStart = h('input', { type: 'checkbox', checked: !!data.autoStart });
     const preferIpv6 = h('input', { type: 'checkbox', checked: !!data.preferIpv6 });
-    const customFields = h('div', { class: 'doh-custom-fields', hidden: select.value !== 'custom' }, customName, customUrl);
-    select.onchange = () => { customFields.hidden = select.value !== 'custom'; };
+    const customFields = h('div', { class: 'doh-custom-fields' }, customName, customUrl);
+    const customRow = h('div', { class: 'setting-item', hidden: select.value !== 'custom' }, customFields);
+    select.onchange = () => { customRow.hidden = select.value !== 'custom'; };
     const dohPayload = (extra = {}) => ({
       provider: select.value,
       customName: customName.value.trim(),
@@ -1725,7 +1747,7 @@ export async function networkView(root, _m, _q, ctx, secret = '') {
     }, (result) => toast(`解析成功：${result.addresses.join(', ')} · ${result.ms}ms`));
     sections.push(h('div', { class: 'setting-group' },
       h('div', { class: 'setting-item setting-row' }, h('div', null, h('div', { class: 'lab' }, 'DNS over HTTPS'), status), select),
-      h('div', { class: 'setting-item' }, customFields),
+      customRow,
       h('label', { class: 'setting-item setting-row toggle-row' }, h('div', null, h('div', { class: 'lab' }, '服务启动时自动恢复'), h('div', { class: 'hint' }, '关闭时本次仍可手动启用；重启 Node 服务后不会自动开启。')), autoStart),
       h('label', { class: 'setting-item setting-row toggle-row' }, h('div', null, h('div', { class: 'lab' }, '优先尝试 IPv6'), h('div', { class: 'hint' }, '开启后先查询 AAAA，再回退 A；没有可用 IPv6 路由时建议关闭。')), preferIpv6),
       h('div', { class: 'setting-item' }, h('div', { class: 'setting-actions' }, ...actionButtons, opsExit(ctx, secret)),
@@ -1955,15 +1977,49 @@ function handleClipboardPaste(event) {
 function showOnboarding() {
   if (setting.onboardingCompleted) return;
   let step = 0;
+  const appRoot = typeof document !== 'undefined' ? document.getElementById('app') : null;
   const modal = h('div', { class: 'onboarding-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新手引导' });
-  const card = h('div', { class: 'card onboarding-card' });
+  const card = h('div', { class: 'card onboarding-card', tabindex: '-1' });
   const pages = [
     ['欢迎使用 JM Web', '这是面向桌面与移动浏览器的完整阅读、收藏、离线与工具空间。'],
     ['内容提示', '服务返回的内容可能不适合未成年人或公共场合。继续即表示你已了解并会遵守所在地规则。'],
     ['选择偏好', '你可以稍后在设置中修改主题、阅读模式、过滤标签、应用锁和备份。'],
   ];
+  const onKeyDown = (event) => {
+    if (event.key !== 'Tab' || typeof card.querySelectorAll !== 'function') return;
+    const focusable = [...card.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || !card.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus({ preventScroll: true });
+    } else if (!event.shiftKey && (document.activeElement === last || !card.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  };
+  const closeOnboarding = () => {
+    if (typeof document !== 'undefined') document.removeEventListener('keydown', onKeyDown, true);
+    if (appRoot && !locked) appRoot.inert = false;
+    document.body?.classList?.remove?.('modal-open');
+    modal.remove();
+  };
   const render = () => {
     const [title, text] = pages[step];
+    const primaryBtn = h('button', {
+      class: 'btn primary', type: 'button',
+      onclick: () => {
+        if (step < pages.length - 1) {
+          step++;
+          render();
+        } else {
+          updateSetting({ onboardingCompleted: true, nsfwWarningDismissed: true });
+          closeOnboarding();
+          if (!unlockedTasksDeferred) runUnlockedTasks();
+        }
+      },
+    }, step === pages.length - 1 ? '开始使用' : '继续');
     card.replaceChildren(...[
       h('div', { class: 'onboarding-step' }, `步骤 ${step + 1} / ${pages.length}`),
       h('h2', { style: 'margin:0' }, title),
@@ -1972,11 +2028,17 @@ function showOnboarding() {
         h('div', { class: 'setting-item' }, toggleRow('自动签到', 'autoSignInEnabled')),
         h('div', { class: 'setting-item' }, toggleRow('剪贴板编号检测', 'clipboardAutoDetectEnabled')),
         h('div', { class: 'setting-item' }, toggleRow('显示 AI 入口', 'showAiEntry'))) : null,
-      h('div', { style: 'display:flex;justify-content:flex-end;gap:8px;margin-top:10px' },
+      h('div', { style: 'display:flex;justify-content:flex-end;gap:10px;margin-top:10px' },
         step ? h('button', { class: 'btn', type: 'button', onclick: () => { step--; render(); } }, '上一步') : null,
-        h('button', { class: 'btn primary', type: 'button', onclick: () => { if (step < pages.length - 1) { step++; render(); } else { updateSetting({ onboardingCompleted: true, nsfwWarningDismissed: true }); modal.remove(); if (!unlockedTasksDeferred) runUnlockedTasks(); } } }, step === pages.length - 1 ? '开始使用' : '继续')),
+        primaryBtn),
     ].filter(Boolean));
+    queueMicrotask(() => {
+      if (modal.isConnected !== false) primaryBtn.focus({ preventScroll: true });
+    });
   };
+  if (appRoot) appRoot.inert = true;
+  document.body?.classList?.add?.('modal-open');
+  if (typeof document !== 'undefined') document.addEventListener('keydown', onKeyDown, true);
   modal.append(card); document.body.append(modal); render();
 }
 

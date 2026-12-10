@@ -147,12 +147,15 @@ export function applyTheme() {
   }
   document.documentElement.classList.toggle('privacy-mode', !!setting.privacyMode);
   document.title = setting.privacyMode ? '阅读空间' : 'JM Web';
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (!meta) return;
-  const prefersDark = typeof window.matchMedia === 'function'
+  const metas = typeof document.querySelectorAll === 'function'
+    ? [...document.querySelectorAll('meta[name="theme-color"]')]
+    : [document.querySelector?.('meta[name="theme-color"]')].filter(Boolean);
+  if (!metas.length) return;
+  const prefersDark = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const dark = setting.theme === 'dark' || (setting.theme === 'auto' && prefersDark);
-  meta.setAttribute('content', dark ? '#0c0e13' : '#f5f6f8');
+  const color = dark ? '#0c0e13' : '#f5f6f8';
+  metas.forEach((meta) => meta.setAttribute('content', color));
 }
 
 export function getPersonas() { return readJSON(KEY.personas, []); }

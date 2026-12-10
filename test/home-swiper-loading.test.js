@@ -208,9 +208,18 @@ function restoreGlobals() {
   const jumpSwiper = buildSwiper(items, jumpCleanups, '测试精选');
   const jumpSlides = jumpSwiper.children.filter((child) => child.classList.contains('slide'));
   const dots = findByClass(jumpSwiper, 'dots');
+  assert.strictEqual(dots.children[0].tagName, 'BUTTON', '轮播圆点指示器应使用可键盘聚焦的原生 button');
   dots.children[4].dispatch('click');
   assert.deepStrictEqual(loadedIndexes(jumpSlides), [0, 4, 5]);
   assert.ok(jumpSlides[4].classList.contains('on'));
+
+  // 触屏左滑/右滑应切换轮播页，且不误触外层详情跳转。
+  jumpSwiper.dispatch('touchstart', { touches: [{ clientX: 240, clientY: 120 }] });
+  jumpSwiper.dispatch('touchmove', { touches: [{ clientX: 160, clientY: 124 }] });
+  jumpSwiper.dispatch('touchend', { touches: [] });
+  assert.ok(jumpSlides[5].classList.contains('on'), '左滑超过阈值应切到下一张');
+  jumpSlides[5].dispatch('click');
+  assert.strictEqual(global.location.hash, '#/', '横滑翻页后的合成 click 不得误触发详情跳转');
 
   [...cleanups, ...jumpCleanups].forEach((cleanup) => cleanup());
   assert.strictEqual(intervals.size, 0, '销毁首页时必须继续清理自动轮播定时器');

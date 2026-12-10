@@ -665,7 +665,10 @@ export function openModal(options = {}) {
     if (closed) return;
     closed = true;
     openModals.delete(close);
-    if (typeof document !== 'undefined') document.removeEventListener('keydown', onKeyDown, true);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.body?.classList?.toggle?.('modal-open', openModals.size > 0);
+    }
     if (typeof window !== 'undefined') window.removeEventListener('hashchange', onHashChange);
     backdrop.remove();
     if (priorActive && typeof priorActive.focus === 'function' && priorActive.isConnected !== false) {
@@ -681,6 +684,7 @@ export function openModal(options = {}) {
   openModals.add(close);
   if (typeof document !== 'undefined') {
     document.addEventListener('keydown', onKeyDown, true);
+    document.body?.classList?.toggle?.('modal-open', true);
     document.body.appendChild(backdrop);
   }
   if (typeof window !== 'undefined') {

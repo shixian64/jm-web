@@ -58,10 +58,14 @@ body.offline-reading #tabbar {
   cursor: pointer;
 }
 
-.offline-reader-btn:hover,
+.offline-reader-btn:hover {
+  background: rgba(255, 255, 255, .1);
+}
+
 .offline-reader-btn:focus-visible {
   background: rgba(255, 255, 255, .1);
-  outline: 2px solid transparent;
+  outline: 2px solid color-mix(in srgb, var(--primary, #e5588a) 72%, #fff);
+  outline-offset: 2px;
 }
 
 .offline-reader-pages {
@@ -449,7 +453,7 @@ body.offline-reading #tabbar {
 }
 
 .download-action {
-  min-height: 32px;
+  min-height: 34px;
   padding: 5px 11px;
   border: 1px solid var(--line, #dfe2e8);
   border-radius: 9px;
@@ -458,6 +462,7 @@ body.offline-reading #tabbar {
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  transition: border-color .16s ease, background-color .16s ease, color .16s ease;
 }
 
 .download-action:hover,
@@ -477,7 +482,13 @@ body.offline-reading #tabbar {
 }
 
 .download-action.danger {
-  color: #bd2945;
+  color: var(--danger, #d8444d);
+}
+
+.download-action.danger:hover:not(:disabled),
+.download-action.danger:focus-visible {
+  border-color: color-mix(in srgb, var(--danger, #d8444d) 48%, var(--line, #dfe2e8));
+  background: color-mix(in srgb, var(--danger, #d8444d) 10%, var(--card, #fff));
 }
 
 .download-empty {
