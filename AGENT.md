@@ -314,6 +314,25 @@ docker compose --project-name jm-web --project-directory "$REL" \
 9. **生产验收**：分别验证笔记本直连、入口代理和公网域名。
 10. **失败回滚**：恢复原 `current`、原 Compose 覆盖文件和旧镜像；不得覆盖或回滚生产数据，除非有独立的数据恢复方案。
 
+### 生产切换与收尾的固定入口
+
+从服务器开发仓库运行 `release-stage.sh`，不要从 PowerShell 拼接内嵌的 Compose、Git 或清理命令。
+候选验证、预部署备份、原子替换覆盖文件及 `current` 仍按下文执行；本入口不代为备份或移动链接。
+在同一次串行发布中执行，每一步核对状态后再进入下一步：
+
+1. 候选通过、**替换之前**：`bash "$SRC/scripts/release-stage.sh" config "$ID" "$STAGED_OVERRIDE"`。
+   `SRC=/home/shixian/project/jm-web-src`，`ID` 为候选 Release ID，`STAGED_OVERRIDE` 是拟启用覆盖文件的绝对路径。
+2. 完成备份、替换覆盖文件及原子切换后：`bash "$SRC/scripts/release-stage.sh" up "$ID"`。
+   脚本依赖 Python 3。替换前及启动前都检查解析后的 Compose 项目、两个服务及容器名、Release ID 和完整 Git SHA，不打印含口令的配置。启动后对两容器分别核对服务名、Release ID、完整 SHA 和健康状态。
+   输出 `RELEASE_ACTIVE` 只证明容器切换完成，仍需执行原有哈希与业务验收。
+3. 验收通过后单独运行 `bash "$SRC/scripts/release-stage.sh" finish "$ID"`。脚本在开发仓库查 Git，
+   使用项目级 Compose 查看容器状态，并以 `--root` 明确传入清理根目录；默认只列计划。
+   人工核对计划后才可再运行 `finish "$ID" --apply`。
+
+退出码 10 表示配置或目标版本运行状态未确认：停止后续步骤，按当前阶段核实（切换前不可误回滚）。
+退出码 20 和 `POSTCHECK_FAILED` 表示版本已确认运行，但 Git、状态查询或清理失败：只重试收尾，
+不要自动回滚，也不要报告清理成功。参数错误为 64。回滚仍须先恢复旧覆盖和链接，再对旧 ID 使用同一 `up` 入口。
+
 ### GHCR 预构建镜像（可选）
 
 - 主 Compose 同时构建 `jm-web` 和 `translation-service`；不带服务名的 `up -d`、`stop`、`restart`、`down` 统一管理两个容器。单独操作 `jm-web` 容器不代表同步操作翻译容器。

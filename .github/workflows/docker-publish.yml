@@ -37,6 +37,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Test production release stages (mock Docker)
+        run: bash test/release-stage.test.sh
+
       - name: Run static checks
         run: npm run check
 
