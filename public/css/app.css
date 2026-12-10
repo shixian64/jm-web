@@ -1373,6 +1373,7 @@ body.reading #main { padding: 0; }
 
 /* ---------- 个人中心 / 签到 / 设置 ---------- */
 .user-page, .settings-page { max-width: var(--content-narrow); }
+.menu-list.guest-feedback-entry { max-width: 380px; margin: 14px auto 0; }
 .login-intro { padding-bottom: 8px !important; }
 .login-intro .big { margin-bottom: 14px; color: var(--primary); }
 .login-intro h1 { margin: 0; color: var(--text); font-size: 25px; letter-spacing: -.04em; }

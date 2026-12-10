@@ -682,6 +682,14 @@ export function mountReader(root, photoId, query, options = {}) {
     onZoom: (value) => setZoom(value),
     onPage: (idx) => jumpToPage(idx),
     onChapter: (delta) => navigateChapter(delta),
+    onFeedback: async (text, context, requestSignal) => {
+      if (state.destroyed || offline || navigator.onLine === false) throw new Error('offline');
+      await apiRequest('/feedback', {
+        method: 'POST', signal: requestSignal,
+        body: JSON.stringify({ text, category: '问题反馈', ...(context ? { context } : {}) }),
+      });
+    },
+    onFeedbackSent: () => showHint('留言已发布，可在「我的 → 反馈留言板」查看回复'),
   });
   const brightnessLayer = h('div', { class: 'r-brightness-layer', 'aria-hidden': 'true' });
 
@@ -786,6 +794,7 @@ export function mountReader(root, photoId, query, options = {}) {
       shunt: setting.shunt,
       prefetchCount: setting.prefetchCount,
       offline,
+      chapterId: state.photoId,
       sourceReady: state.images.length > 0,
       sourceRefreshPending,
       pageFit: setting.pageFit,
@@ -1140,6 +1149,7 @@ export function mountReader(root, photoId, query, options = {}) {
     if (state.destroyed) return; // 路由清理与手动 close 可能双重触发
     flushHistory();
     state.destroyed = true;
+    settingsUI.destroy();
     sourceRefreshSeq++;
     imageController.abort();
     warmingTranslationPages.clear();

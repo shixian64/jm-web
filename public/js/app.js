@@ -28,6 +28,7 @@ function lazyModule(loader) {
 const loadReader = lazyModule(() => import('./reader.js'));
 const loadDownloadView = lazyModule(() => import('./download-view.js'));
 const loadUser = lazyModule(() => import('./user.js'));
+const loadFeedback = lazyModule(() => import('./feedback.js'));
 const loadAnalytics = lazyModule(() => import('./analytics-view.js'));
 
 // 模块加载期间路由可能已经离开；此时不得再向共享的 main 渲染旧页面。
@@ -110,6 +111,7 @@ const tabbar = h('nav', { id: 'tabbar', 'aria-label': '移动导航' },
 
 /* ---------- 路由 ---------- */
 const routes = [
+  { re: /^\/feedback\/?$/, view: lazyView(loadFeedback, (mod, r, _m, q, ctx) => mod.feedbackView(r, q, ctx)) },
   { re: /^\/analytics\/?$/, view: lazyView(loadAnalytics, (mod, r, _m, q, ctx) => mod.analyticsView(r, q, ctx)) },
   { re: /^\/popular\/?$/, view: lazyView(loadAnalytics, (mod, r, _m, q, ctx) => mod.analyticsView(r, q, ctx, true)) },
   { re: /^\/$/, view: (r, _m, _q, ctx) => homeView(r, ctx) },
@@ -422,7 +424,7 @@ function highlightNav(path) {
       || path.startsWith('/advanced') || path.startsWith('/blocked-tags') || path.startsWith('/palette')
       || path.startsWith('/security') || path.startsWith('/backup') || path.startsWith('/personas')
       || path.startsWith('/ai') || path.startsWith('/network') || path.startsWith('/logs')
-      || path.startsWith('/extract') || path.startsWith('/cache') || path.startsWith('/about')) ? '#/user'
+      || path.startsWith('/extract') || path.startsWith('/cache') || path.startsWith('/feedback') || path.startsWith('/about')) ? '#/user'
     : null;
   document.querySelectorAll('#topbar .nav-links a, #topbar #avatar-mini, #tabbar a').forEach((a) => {
     const active = desktopActive;

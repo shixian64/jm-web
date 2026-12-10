@@ -4,7 +4,7 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v32';
+const CACHE_VERSION = 'jmw-shell-v33';
 const SHELL = [
   '/',
   '/index.html',
@@ -12,6 +12,8 @@ const SHELL = [
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/css/app.css',
+  '/css/feedback.css',
+  '/js/feedback.js',
   '/css/favorites.css',
   '/css/analytics.css',
   '/css/offline.css',

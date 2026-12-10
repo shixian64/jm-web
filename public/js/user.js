@@ -339,7 +339,7 @@ export function userView(root, ctx) {
       }
     } catch (e) {
       if (destroyed || isInactive(ctx) || controller.signal.aborted || isAbort(e) || seq !== loadSeq) return;
-      content.replaceChildren(errorBox(e.message, load));
+      content.replaceChildren(errorBox(e.message, load), guestFeedbackLink());
     } finally {
       if (loadController === controller) loadController = null;
     }
@@ -373,6 +373,11 @@ function profileSkeleton() {
       h('div', { class: 'skeleton-line wide', style: 'margin:6px auto' }),
       h('div', { class: 'skeleton-line short', style: 'margin:8px auto 2px' }))),
     h('div', { class: 'menu-list' }, menuRows));
+}
+
+function guestFeedbackLink() {
+  return h('div', { class: 'menu-list guest-feedback-entry' },
+    menuItem('message-square', '反馈留言板 · 无需登录', '#/feedback'));
 }
 
 function renderLogin(page, ctx, reload) {
@@ -416,7 +421,7 @@ function renderLogin(page, ctx, reload) {
       h('h1', null, '你的阅读空间'),
       h('p', null, '登录后可同步收藏与阅读记录'),
     ),
-    form,
+    form, guestFeedbackLink(),
   );
 }
 
@@ -462,6 +467,7 @@ function renderProfile(page, me, ctx, reload, beforeReplace) {
       menuItem('smartphone', '本地阅读记录', '#/local-history'),
       menuItem('message-square', '我的评论', '#/my-comments'),
       menuItem('inbox', '下载与离线缓存', '#/downloads'),
+      menuItem('message-square', '反馈留言板', '#/feedback'),
       setting.showAiEntry ? menuItem('message-square', 'AI 对话', '#/ai') : null,
       menuItem('layout-grid', '完整功能中心', '#/advanced'),
       menuItem('settings', '设置', '#/settings'),

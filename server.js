@@ -43,6 +43,7 @@ const sessions = require('./lib/sessions');
 const settings = require('./lib/settings');
 const features = require('./lib/features');
 const { Analytics } = require('./lib/analytics');
+const { FeedbackBoard, adminAllowed: feedbackAdminAllowed } = require('./lib/feedback-board');
 const {
   ChapterAiScheduler, chapterSourceTitle, effectiveChapterTitle, CHAPTER_AI_PROMPT_VERSION,
 } = require('./lib/chapter-ai');
@@ -300,6 +301,8 @@ const API_METHODS = Object.freeze({
   '/config/api-host': ['POST'],
   '/auth': ['POST'],
   '/me': ['GET'],
+  '/feedback': ['GET', 'POST'],
+  '/feedback/manage': ['POST'],
   '/analytics': ['GET'],
   '/analytics/event': ['POST'],
   '/login': ['POST'],
@@ -667,7 +670,7 @@ function readBody(req, limit = 1 << 20, signal = null, timeoutMs = BODY_READ_TIM
   });
 }
 
-async function readJsonBody(req, signal = null) {
+async function readJsonBody(req, signal = null, limit = 1 << 20) {
   const contentType = String((req.headers && req.headers['content-type']) || '')
     .split(';', 1)[0].trim().toLowerCase();
   if (contentType !== 'application/json' && !/^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(contentType)) {
@@ -676,7 +679,7 @@ async function readJsonBody(req, signal = null) {
     if (typeof req.resume === 'function') req.resume();
     throw new ApiError('Content-Type 必须为 application/json', 415);
   }
-  const buf = await readBody(req, 1 << 20, signal);
+  const buf = await readBody(req, limit, signal);
   if (!buf.length) return {};
   let value;
   try {
@@ -786,6 +789,8 @@ if (!ACCESS_SECRET) {
   }
 }
 
+const feedbackBoard = new FeedbackBoard(settings.DATA_DIR);
+const feedbackAdminPassword = process.env.FEEDBACK_ADMIN_PASSWORD || '';
 const analytics = new Analytics({ dataDir: settings.DATA_DIR, secret: ACCESS_SECRET, warn: console.warn });
 function ensureVisitor(req, res) {
   if (req.jmwVisitor) return req.jmwVisitor;
@@ -2069,6 +2074,7 @@ async function api(req, res, u, requestSignal) {
   // 翻译缓存探测也不依赖 JM 登录态；并发探测不应生成空 jmw_sid 文件。
   const stateless = route === '/auth' || route === '/img'
     || route === '/translation/page' || route === '/translation/job' || route === '/translation/cache'
+    || route === '/feedback' || route === '/feedback/manage'
     || route === '/analytics' || route === '/analytics/event';
   const jar = stateless ? { cookiesByOrigin: {}, user: null, apiHost: '' } : ensureJar(req, res);
   if (route === '/me') ensureVisitor(req, res);
@@ -2207,6 +2213,36 @@ async function api(req, res, u, requestSignal) {
     }
 
     /* ---- 用户 ---- */
+    case '/feedback':
+    case '/feedback/manage': {
+      const ip = clientIp(req);
+      const managing = route === '/feedback/manage';
+      const filter = q.get('filter') ?? 'all';
+      const adminRead = req.method === 'GET' && filter === 'pending';
+      if (managing || adminRead) {
+        const denyKey = `feedback-admin-deny:${ip}`;
+        const denied = rateBuckets.get(denyKey);
+        if (denied && denied.resetAt >= Date.now() && denied.count >= 8) {
+          return sendJson(res, 429, { error: '尝试过于频繁，请稍后再试' });
+        }
+        if (!feedbackAdminAllowed(feedbackAdminPassword, ACCESS_PASSWORD, req.headers['x-feedback-admin'])) {
+          if (!rateLimit(denyKey, 8, 15 * 60_000)) return sendJson(res, 429, { error: '尝试过于频繁' });
+          return sendJson(res, 403, { error: '需要独立的留言板站长口令' });
+        }
+      }
+      if (req.method === 'GET') {
+        if (!rateLimit(`feedback-read:${ip}`, 120, 60_000)) return sendJson(res, 429, { error: '请求过于频繁' });
+        return sendJson(res, 200, await feedbackBoard.list(q.get('page') ?? '1', filter));
+      }
+      const bucket = managing ? 'admin-write' : 'post';
+      if (!rateLimit(`feedback-${bucket}:${ip}`, managing ? 80 : 6, 60_000) ||
+          !rateLimit(`feedback-${bucket}:global`, managing ? 160 : 60, 60_000)) {
+        return sendJson(res, 429, { error: '操作过于频繁，请稍后重试' });
+      }
+      const body = await readJsonBody(req, requestSignal, 16 * 1024);
+      if (managing) return sendJson(res, 200, await feedbackBoard.manage(body));
+      return sendJson(res, 201, await feedbackBoard.create(body));
+    }
     case '/analytics': {
       if (!rateLimit(`analytics-read:${clientIp(req)}`, 90, 60000) || !rateLimit('analytics-read:global', 600, 60000)) return sendJson(res, 429, { error: '统计查询过于频繁' });
       const days = Number(q.get('days') || 7);

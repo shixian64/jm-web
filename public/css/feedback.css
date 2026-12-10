@@ -1,0 +1,84 @@
+/* 留言板与站点共用颜色、按钮、表单和内容栏宽度；不影响阅读器或其他路由。 */
+.page.fb-page { max-width: var(--content-narrow); }
+.fb-page [hidden] { display: none !important; }
+.fb-page h1, .fb-page h2, .fb-page h3, .fb-page p { margin: 0; }
+.fb-crumb { font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
+.fb-crumb a { display: inline-flex; align-items: center; gap: 3px; min-height: 36px; }
+.fb-crumb a:hover, .fb-link:hover { color: var(--primary-strong); }
+.fb-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: clamp(14px, 2vw, 21px);
+}
+.fb-heading h1 { display: flex; align-items: center; gap: 7px; margin: 0 0 6px; font-size: 16px; font-weight: 650; line-height: 1.45; }
+.fb-heading h1 svg { color: var(--primary-strong); }
+.fb-heading p, .fb-empty p, .fb-help { color: var(--text-2); font-size: 13px; line-height: 1.65; }
+.fb-write { flex: none; }
+.fb-panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+.fb-compose { margin-top: 12px; padding: 20px; }
+.fb-section-cap, .fb-feed-head, .fb-label-row, .fb-footer, .fb-entry-head { display: flex; gap: 10px; align-items: center; }
+.fb-section-cap, .fb-feed-head, .fb-label-row, .fb-footer { justify-content: space-between; }
+.fb-page h2 { font-size: 18px; line-height: 1.4; letter-spacing: -.025em; }
+.fb-options { margin-top: 8px; border-bottom: 1px solid var(--line); }
+.fb-options summary { cursor: pointer; padding: 12px 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+.fb-options summary:hover { color: var(--text); }
+.fb-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 0 0 14px; }
+.fb-page label { display: block; font-size: 13px; font-weight: 630; }
+.fb-fields .input { margin-top: 5px; }
+.fb-page .input { display: block; width: 100%; min-width: 0; }
+.fb-page textarea.input { min-height: 76px; resize: vertical; line-height: 1.65; }
+.fb-fields small, .fb-count, .fb-sort, .fb-context, .fb-entry time, .fb-footer, .fb-pager { font-size: 12px; color: var(--text-2); }
+.fb-fields small { font-weight: normal; margin-left: 6px; }
+.fb-label-row { margin: 10px 0 5px; }
+.fb-count, .fb-entry time { font-variant-numeric: tabular-nums; }
+.fb-actions, .fb-auth-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; margin-top: 12px; }
+.fb-actions .btn, .fb-auth-row .btn { flex: none; }
+.fb-help { font-size: 12px; }
+.fb-page .fb-error:not(:empty) { color: var(--danger); font-size: 13px; margin-top: 8px; overflow-wrap: anywhere; }
+.fb-feed { margin-top: 27px; }
+.fb-feed-head { margin: 0 2px 12px; }
+.fb-sort { margin-left: auto; }
+.fb-list { display: grid; gap: 10px; }
+.fb-entry { padding: 17px 20px 19px; }
+.fb-entry-head { gap: 8px; }
+.fb-entry-head strong { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.fb-avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--bg-soft); color: var(--text-2); display: grid; place-items: center; flex: none; }
+.fb-entry time { margin-left: auto; flex: none; }
+.fb-tags, .fb-tools, .fb-tool-row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.fb-tags { margin: 11px 0 8px; }
+.fb-tag, .fb-status { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; line-height: 1.55; padding: 2px 7px; border-radius: 5px; font-weight: 600; }
+.fb-tag { color: var(--text-2); background: var(--bg-soft); }
+.fb-tag[data-kind="功能建议"] { background: color-mix(in srgb, var(--secondary) 10%, var(--card)); color: color-mix(in srgb, var(--secondary) 64%, var(--text)); }
+.fb-status { color: color-mix(in srgb, var(--ok) 72%, var(--text)); background: color-mix(in srgb, var(--ok) 11%, var(--card)); }
+.fb-body, .fb-reply p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.fb-body { font-size: 15px; }
+.fb-reply { margin-top: 14px; padding: 10px 14px; background: color-mix(in srgb, var(--primary) 4%, var(--card-2)); border-left: 2px solid color-mix(in srgb, var(--primary) 62%, var(--line)); border-radius: 0 10px 10px 0; }
+.fb-reply-label { display: inline-flex; align-items: center; gap: 5px; color: var(--primary-strong); font-size: 12px; font-weight: 680; }
+.fb-reply p { font-size: 14px; margin-top: 3px; }
+.fb-empty, .fb-loading { text-align: center; padding: 36px 16px; }
+.fb-empty-icon { display: inline-grid; place-items: center; width: 50px; height: 50px; border-radius: 16px; background: var(--bg-soft); color: var(--text-2); margin-bottom: 13px; }
+.fb-empty h3 { font-size: 16px; font-weight: 660; }
+.fb-empty p { margin-top: 4px; }
+.fb-empty .btn { margin-top: 12px; }
+.fb-loading { font-size: 14px; color: var(--text-2); }
+.fb-pager:not(:empty) { margin-top: 15px; display: flex; gap: 15px; align-items: center; justify-content: center; }
+.fb-footer { margin: 16px 2px 0; border-top: 1px solid var(--line); padding-top: 7px; }
+.fb-link { font: inherit; font-size: 13px; font-weight: 580; background: none; border: none; color: var(--text-2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 40px; padding: 4px 5px; }
+.fb-auth { max-width: 430px; padding: 12px 0; margin-left: auto; }
+.fb-auth-row { margin-top: 5px; }
+.fb-tools { margin-top: 10px; border-top: 1px solid var(--line); }
+.fb-editor { padding-top: 6px; }
+.fb-tool-row { justify-content: flex-end; margin-top: 8px; }
+.fb-segment { display: inline-flex; padding: 3px; background: var(--bg-soft); border-radius: 10px; gap: 3px; }
+.fb-tab { border: 0; border-radius: 7px; background: transparent; color: var(--text-2); font: inherit; font-size: 12px; padding: 6px 10px; cursor: pointer; }
+.fb-tab[aria-pressed="true"] { color: var(--text); background: var(--card); box-shadow: 0 1px 3px var(--line); font-weight: 650; }
+@media (max-width: 540px) {
+  .fb-write { padding-inline: 12px; min-height: 44px; }
+  .fb-feed { margin-top: 22px; }
+  .fb-compose, .fb-entry { padding: 16px; }
+  .fb-page .input { font-size: 16px; }
+  .fb-actions { align-items: flex-end; }
+}
+@media (max-width: 360px) {
+  .fb-fields { grid-template-columns: 1fr; gap: 9px; }
+}

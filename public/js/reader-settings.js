@@ -36,6 +36,7 @@ function rangeRow(label, input, value) {
  *   onZoom: (value:number) => void,
  *   onPage: (value:number) => void,
  *   onChapter: (delta:number) => void,
+ *   onFeedback: (text:string, context:object|null, signal:AbortSignal) => Promise<void>,
  * }} options
  */
 export function createReaderSettings(options) {
@@ -190,6 +191,93 @@ export function createReaderSettings(options) {
     tapModeSelect,
   );
 
+  // Compose in the existing drawer: the reader surface, zoom and page offset stay intact.
+  let composer = null;
+  let sending = null;
+  const feedbackBtn = h('button', {
+    type: 'button', class: 'r-chapter-btn', style: 'width:100%', onclick: openFeedback,
+  }, icon('message-square', 17), '反馈本页问题');
+  const feedbackSection = h('section', { class: 'r-setting-section' },
+    h('h4', null, '站务反馈'), feedbackBtn);
+
+  function openFeedback() {
+    if (composer || sending) return;
+    const snap = options.getSnapshot();
+    if (snap.offline || !snap.total) return;
+    const context = { chapterId: String(snap.chapterId), page: snap.current + 1 };
+    const text = h('textarea', {
+      class: 'input', rows: 4, maxlength: 1000, required: true,
+      'aria-label': '问题描述', placeholder: '例如：这一页的翻译盖住了原字…',
+      style: 'width:100%;resize:vertical',
+    });
+    const attach = h('input', { type: 'checkbox', class: 'r-switch', 'aria-label': '附上章节和页码' });
+    const status = h('p', { class: 'r-setting-desc', role: 'status', 'aria-live': 'polite' },
+      '留言会公开展示，请勿填写联系方式或其他隐私信息。');
+    const cancel = h('button', { type: 'button', class: 'r-chapter-btn', onclick: () => options.onClose() }, '取消');
+    const submit = h('button', { type: 'submit', class: 'btn primary' }, '公开留言');
+    const form = h('form', { class: 'r-settings-body' },
+      h('section', { class: 'r-setting-section' }, h('h4', null, '问题描述'), text,
+        switchRow('附上章节和页码', '仅勾选后公开：章节 ' + context.chapterId + ' · 第 ' + context.page + ' 页', attach),
+        status, h('div', { class: 'r-chapter-actions' }, cancel, submit)));
+    const body = panel.querySelector('.r-settings-body');
+    const heading = panel.querySelector('h3');
+    const oldTop = body.scrollTop;
+    composer = { form, body, heading, oldTop };
+    body.replaceWith(form);
+    heading.textContent = '反馈本页问题';
+    closeBtn.title = '关闭反馈';
+    closeBtn.setAttribute('aria-label', closeBtn.title);
+    status.tabIndex = -1;
+    status.focus({ preventScroll: true });
+    const blocked = () => navigator.onLine === false || options.getSnapshot().offline;
+    if (blocked()) status.textContent = '当前离线，恢复连接后可以留言。';
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (sending) return;
+      if (blocked()) { status.textContent = '当前离线，草稿已保留。联网后再试。'; return; }
+      if (!text.value.trim()) { status.textContent = '请先写下问题描述。'; return; }
+      const controller = new AbortController();
+      sending = controller;
+      submit.disabled = attach.disabled = true;
+      text.readOnly = true;
+      submit.textContent = '提交中…';
+      cancel.textContent = '关闭';
+      status.textContent = '正在发送。关闭面板不会撤回已送达的留言。';
+      try {
+        await options.onFeedback(text.value.trim(), attach.checked ? context : null, controller.signal);
+        if (controller.signal.aborted) return;
+        options.onClose();
+        options.onFeedbackSent?.();
+      } catch (error) {
+        if (!controller.signal.aborted) status.textContent =
+          error?.status === 429 ? '留言过于频繁，请稍后再试。草稿已保留。' :
+          error?.status === 409 ? '相同留言已提交，请到留言板查看。' :
+          error?.status === 401 ? '站点验证已失效，请重新验证后提交。' :
+          error?.status === 400 ? '请检查留言内容后重新提交。草稿已保留。' :
+          '留言未能确认发布，草稿已保留。请稍后再试。';
+      } finally {
+        if (sending === controller) sending = null;
+        submit.disabled = attach.disabled = false;
+        text.readOnly = false;
+        submit.textContent = '公开留言';
+        cancel.textContent = '取消';
+      }
+    });
+  }
+
+  function resetFeedback() {
+    sending?.abort();
+    sending = null;
+    if (!composer) return;
+    const { form, body, heading, oldTop } = composer;
+    composer = null;
+    form.replaceWith(body);
+    body.scrollTop = oldTop;
+    heading.textContent = '阅读设置';
+    closeBtn.title = '关闭阅读设置';
+    closeBtn.setAttribute('aria-label', closeBtn.title);
+  }
+
   const panel = h('aside', {
     class: 'r-settings', role: 'dialog', 'aria-modal': 'true',
     'aria-labelledby': titleId, 'aria-hidden': 'true',
@@ -225,6 +313,7 @@ export function createReaderSettings(options) {
         rangeRow('当前缩放', zoom, zoomValue),
         switchRow('自动隐藏控制', '闲置后隐藏工具栏和进度条', autoHide),
       ),
+      feedbackSection,
       h('section', { class: 'r-setting-section' },
         h('h4', null, '性能'),
         h('label', { class: 'r-setting-row' },
@@ -258,6 +347,12 @@ export function createReaderSettings(options) {
     ),
   );
   panel.inert = true;
+  panel.addEventListener('keydown', (e) => {
+    if (!composer || e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    options.onClose();
+  });
 
   function refresh() {
     const s = options.getSnapshot() || {};
@@ -305,6 +400,8 @@ export function createReaderSettings(options) {
     zoom.value = String(Math.round(clamp(s.zoom || 1, 1, 4) * 100));
     zoom.disabled = !supportZoom.checked || mode === 'scroll';
     zoomValue.textContent = `${zoom.value}%`;
+    feedbackSection.hidden = s.offline === true;
+    feedbackBtn.disabled = !s.sourceReady || s.offline === true;
     const total = Math.max(0, Number(s.total) || 0);
     const current = total ? clamp((Number(s.current) || 0) + 1, 1, total) : 1;
     page.max = String(Math.max(1, total));
@@ -325,6 +422,7 @@ export function createReaderSettings(options) {
   }
 
   function close() {
+    resetFeedback();
     mask.classList.remove('on');
     panel.classList.remove('on');
     panel.inert = true;
@@ -332,7 +430,7 @@ export function createReaderSettings(options) {
   }
 
   return {
-    mask, panel, open, close, refresh,
+    mask, panel, open, close, refresh, destroy: resetFeedback,
     isOpen: () => panel.classList.contains('on'),
   };
 }
