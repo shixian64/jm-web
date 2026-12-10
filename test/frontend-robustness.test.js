@@ -80,7 +80,7 @@ function jsonResponse(body, status = 200) {
   const uiUrl = pathToFileURL(path.resolve(__dirname, '..', 'public', 'js', 'ui.js')).href;
   const viewsUrl = pathToFileURL(path.resolve(__dirname, '..', 'public', 'js', 'views.js')).href;
   const { normalizeChapterImages, normalizeReaderSeries } = await import(readerUrl);
-  const { networkView, aboutView } = await import(advancedUrl);
+  const { networkView, logsView, aboutView } = await import(advancedUrl);
   const {
     COMMENT_PAGE_SIZE, imgSrc, chapterImgSrc, commentAvatarSrc, commentContentText,
     commentPageCount, commentPageHasMore, isCommentSpoiler,
@@ -349,6 +349,34 @@ function jsonResponse(body, status = 200) {
   assert.match(networkRoot.textContent, /内置直连（2 条线路）/);
   assert.ok(!networkRoot.textContent.includes('保存并启用'));
 
+  const ops = 'unit-feedback-password';
+  const testCtx = { signal: new AbortController().signal, isActive: () => true };
+  global.fetch = async (url, options) => {
+    if (url === '/api/config') {
+      assert.ok(!new Headers(options?.headers).has('X-JMW-Ops')); return jsonResponse(config);
+    }
+    assert.ok(url.startsWith('/api/logs') || url === '/api/doh');
+    assert.equal(options.redirect, 'error');
+    if (!new Headers(options.headers).has('X-JMW-Ops')) return url === '/api/doh'
+      ? jsonResponse({ restricted: true, opsLogin: true }) : jsonResponse({ opsLogin: true }, 403);
+    assert.equal(new Headers(options.headers).get('X-JMW-Ops'), ops);
+    return jsonResponse(url === '/api/doh' ? { providers: [] } : { logs: [{ message: 'test-entry' }] });
+  };
+  for (const [view, check] of [[logsView, 'test-entry'], [networkView, '保存并启用']]) {
+    const root = new FakeElement('main');
+    await view(root, null, new URLSearchParams(), testCtx);
+    const form = findByClass(root, 'setting-actions');
+    assert.ok(form && !root.textContent.includes(check));
+    const field = form.children[0]; assert.equal(field.attributes.type, 'password');
+    field.value = ops;
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(field.value, ''); assert.ok(root.textContent.includes(check));
+    assert.ok(!root.textContent.includes(ops));
+    const fresh = new FakeElement('main');
+    await view(fresh, null, new URLSearchParams(), testCtx);
+    assert.ok(!fresh.textContent.includes(check));
+  }
+
   global.fetch = async (url) => {
     if (url === '/healthz') return jsonResponse({ ok: false }, 503);
     if (url === '/api/update') return jsonResponse({ currentVersion: '1.0.0', available: false });
@@ -362,7 +390,7 @@ function jsonResponse(body, status = 200) {
   // 不允许未来又退回裸 Promise 链而产生 unhandled rejection。
   const source = require('fs').readFileSync(path.resolve(__dirname, '..', 'public', 'js', 'advanced.js'), 'utf8');
   assert.ok(source.includes("typeof navigator.clipboard.writeText !== 'function'"));
-  assert.ok(source.includes("jsonRequest('/logs', { method: 'DELETE', signal: ctx?.signal })"));
+  assert.ok(source.includes("opsRequest('/logs', { method: 'DELETE', signal: ctx?.signal }, secret)"));
 
   // 章节 AI 的详细描述/简洁总结先只持久化，不能在当前章节列表中直接展示；
   // 标题由服务端按“原标题优先、AI 标题兜底”注入后再渲染。

@@ -43,7 +43,7 @@ const sessions = require('./lib/sessions');
 const settings = require('./lib/settings');
 const features = require('./lib/features');
 const { Analytics } = require('./lib/analytics');
-const { FeedbackBoard, adminAllowed: feedbackAdminAllowed } = require('./lib/feedback-board');
+const { FeedbackBoard, adminAllowed: ownerAllowed, ownerPasswordValid } = require('./lib/feedback-board');
 const {
   ChapterAiScheduler, chapterSourceTitle, effectiveChapterTitle, CHAPTER_AI_PROMPT_VERSION,
 } = require('./lib/chapter-ai');
@@ -790,7 +790,8 @@ if (!ACCESS_SECRET) {
 }
 
 const feedbackBoard = new FeedbackBoard(settings.DATA_DIR);
-const feedbackAdminPassword = process.env.FEEDBACK_ADMIN_PASSWORD || '';
+const ownerPassword = process.env.FEEDBACK_ADMIN_PASSWORD || '';
+const remoteOpsEnabled = !!ACCESS_PASSWORD && ownerPasswordValid(ownerPassword, ACCESS_PASSWORD);
 const analytics = new Analytics({ dataDir: settings.DATA_DIR, secret: ACCESS_SECRET, warn: console.warn });
 function ensureVisitor(req, res) {
   if (req.jmwVisitor) return req.jmwVisitor;
@@ -854,12 +855,15 @@ function requestHasSafeBrowserContext(req) {
 
 /**
  * 日志和全局 DoH 设置属于实例级运维能力，而不是普通访客设置。
- * - 配置访问口令后，沿用站点口令鉴权；
+ * - 配置访问口令后，门禁以外还须验证与留言板管理相同的站长口令；
  * - 未配置口令时只允许直接 TCP 回环、回环 Host、同源 JSON 请求。
  *   该模式刻意不信任反代/NAT；容器或反向代理部署必须配置口令。
  */
 function checkOperationalAccess(req) {
-  if (ACCESS_PASSWORD) return checkAccess(req);
+  if (ACCESS_PASSWORD) {
+    const supplied = req.headers['x-jmw-ops'];
+    return remoteOpsEnabled && checkAccess(req) && ownerAllowed(ownerPassword, ACCESS_PASSWORD, supplied);
+  }
   const peer = normalizeIp(req.socket && req.socket.remoteAddress);
   if (!isLoopbackIp(peer)) return false;
   // 无口令模式不支持任何反代链，避免本机反代错误保留 Host 时把远端当本机。
@@ -2225,7 +2229,7 @@ async function api(req, res, u, requestSignal) {
         if (denied && denied.resetAt >= Date.now() && denied.count >= 8) {
           return sendJson(res, 429, { error: '尝试过于频繁，请稍后再试' });
         }
-        if (!feedbackAdminAllowed(feedbackAdminPassword, ACCESS_PASSWORD, req.headers['x-feedback-admin'])) {
+        if (!ownerAllowed(ownerPassword, ACCESS_PASSWORD, req.headers['x-feedback-admin'])) {
           if (!rateLimit(denyKey, 8, 15 * 60_000)) return sendJson(res, 429, { error: '尝试过于频繁' });
           return sendJson(res, 403, { error: '需要独立的留言板站长口令' });
         }
@@ -2850,7 +2854,7 @@ async function api(req, res, u, requestSignal) {
           providers: (doh.providers || []).map((provider) => provider.id === 'custom'
             ? { id: 'custom', name: '自定义 DoH', url: '' }
             : { id: String(provider.id || ''), name: String(provider.name || ''), url: String(provider.url || '') }),
-          restricted: true,
+          restricted: true, opsLogin: remoteOpsEnabled,
         });
       }
       const body = await readJsonBody(req);
@@ -3194,8 +3198,18 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: '需要访问口令', needAuth: true });
       }
       const operationalRoute = route === '/logs' || (route === '/doh' && req.method !== 'GET') || route === '/doh/test';
-      if (operationalRoute && !checkOperationalAccess(req)) {
-        return sendJson(res, 403, { error: '该运维操作仅限站点管理员' });
+      const suppliedOps = req.headers['x-jmw-ops'] !== undefined;
+      const opsAttempt = (operationalRoute || route === '/doh') && suppliedOps && remoteOpsEnabled;
+      const denyKey = opsAttempt ? 'ops-deny:' + clientIp(req) : null;
+      const denied = denyKey && rateBuckets.get(denyKey);
+      if (denied && denied.resetAt >= Date.now() && denied.count >= 8) {
+        return sendJson(res, 429, { error: '运维验证过于频繁，请稍后再试' });
+      }
+      if ((operationalRoute || (route === '/doh' && suppliedOps)) && !checkOperationalAccess(req)) {
+        if (denyKey && !rateLimit(denyKey, 8, 15 * 60_000)) {
+          return sendJson(res, 429, { error: '运维验证过于频繁，请稍后再试' });
+        }
+        return sendJson(res, 403, { error: '该运维操作仅限站点管理员', opsLogin: remoteOpsEnabled });
       }
       await api(req, res, u, clientAbort.signal);
     } catch (e) {

@@ -116,7 +116,7 @@ async function closeServer() {
   await new Promise((resolve) => server.close(resolve));
 }
 
-async function withProtectedServer(run) {
+async function withProtectedServer(run, ownerPassword = 'unit-feedback-password') {
   const protectedDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jmw-protected-test-'));
   const entry = path.join(__dirname, '..', 'server.js');
   const script = `
@@ -131,6 +131,7 @@ async function withProtectedServer(run) {
     env: {
       ...process.env,
       ACCESS_PASSWORD: 'protected-test-password',
+      FEEDBACK_ADMIN_PASSWORD: ownerPassword,
       JMW_DATA_DIR: protectedDataDir,
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -1513,8 +1514,7 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
 
     await closeServer();
 
-    // 配置 ACCESS_PASSWORD 后，运维接口必须先通过口令；通过口令的远端
-    // 管理员仍可正常读取日志和修改 DoH，不被“仅本机”默认策略误伤。
+    // 站长用同一口令管理留言、日志和全站 DNS；只通过门禁的访客不能远程运维。
     await withProtectedServer(async (protectedPort) => {
       const protectedBase = `http://127.0.0.1:${protectedPort}`;
       const remoteHeaders = { 'X-Forwarded-For': '198.51.100.99' };
@@ -1537,6 +1537,22 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
       assert.strictEqual(protectedResponse.status, 200);
       const authCookie = (protectedResponse.headers.get('set-cookie') || '').split(';', 1)[0];
       assert.match(authCookie, /^jmw_auth=[a-f0-9]{64}$/);
+      for (const candidate of ['', 'protected-test-password', 'wrong-owner-password']) {
+        const headers = { ...remoteHeaders, Cookie: authCookie, ...(candidate ? { 'X-JMW-Ops': candidate } : {}) };
+        for (const [method, route] of (candidate ? [['GET', 'logs']] : [['GET', 'logs'], ['DELETE', 'logs'], ['POST', 'doh'], ['GET', 'doh/test']])) {
+          const denied = await originalFetch(protectedBase + '/api/' + route, { method, headers });
+          assert.strictEqual(denied.status, 403);
+        }
+      }
+      const guestDoh = await originalFetch(protectedBase + '/api/doh', { headers: { Cookie: authCookie } });
+      assert.strictEqual((await guestDoh.json()).restricted, true);
+      const owner = 'unit-feedback-password';
+      const feedback = await originalFetch(protectedBase + '/api/feedback?filter=pending', {
+        headers: { Cookie: authCookie, 'X-Feedback-Admin': owner },
+      });
+      assert.strictEqual(feedback.status, 200);
+      assert.ok(Array.isArray((await feedback.json()).items));
+      remoteHeaders['X-JMW-Ops'] = owner;
 
       protectedResponse = await originalFetch(`${protectedBase}/api/logs`, {
         headers: { ...remoteHeaders, Cookie: authCookie },
@@ -1550,6 +1566,19 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
       assert.strictEqual(protectedResponse.status, 200);
       assert.strictEqual((await protectedResponse.json()).enabled, true);
     });
+
+    // A disabled, weak or reused ops credential never falls back to visitor authority.
+    for (const bad of ['', 'short', 'protected-test-password']) {
+      await withProtectedServer(async port => {
+        const base = 'http://127.0.0.1:' + port;
+        const login = await originalFetch(base + '/api/auth', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'protected-test-password' }) });
+        const Cookie = login.headers.getSetCookie()[0].split(';')[0];
+        const r = await originalFetch(base + '/api/logs', { headers: { Cookie, 'X-JMW-Ops': bad } });
+        assert.strictEqual(r.status, 403);
+        assert.strictEqual((await r.json()).opsLogin, false);
+      }, bad);
+    }
 
     // GET 可 failover；非幂等 POST 收到 5xx 不重放；GET 解密失败可 failover。
     let calls = [];

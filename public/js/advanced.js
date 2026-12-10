@@ -99,6 +99,7 @@ async function jsonRequest(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data?.error || `请求失败（${response.status}）`);
     error.status = response.status;
+    error.opsLogin = data?.opsLogin === true;
     error.needAuth = data?.needAuth === true;
     if (response.status === 401 && error.needAuth && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('jmw-access-required'));
@@ -114,7 +115,7 @@ function isViewInactive(ctx) {
 
 function operationalErrorMessage(error, fallback = '运维操作失败') {
   if (Number(error?.status) === 401) return '需要先通过站点访问口令验证。';
-  if (Number(error?.status) === 403) return '当前连接没有站点管理员权限；容器或反向代理部署请配置 ACCESS_PASSWORD。';
+  if (Number(error?.status) === 403) return '未通过站长验证。请使用留言板管理时的站长口令。';
   if (isAbort(error)) return '';
   return error?.message || fallback;
 }
@@ -1627,10 +1628,28 @@ export async function aiView(root, _m, _q, ctx) {
 
 /* ------------------------------ 网络、日志、维护 ------------------------------ */
 
-export async function networkView(root, _m, _q, ctx) {
+// The credential belongs to one mounted view. Never persist it or send it on a general API request.
+function opsRequest(path, options, secret) {
+  if (!/^\/(?:logs|doh(?:\/test)?)(?:\?|$)/.test(path)) throw new Error('无效运维接口');
+  return jsonRequest(path, { ...options, cache: 'no-store', redirect: 'error', mode: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(secret ? { 'X-JMW-Ops': secret } : {}) } });
+}
+
+function opsForm(ctx, reopen) {
+  const field = h('input', { type: 'password', class: 'input', autocomplete: 'off', required: true,
+    maxlength: 256, placeholder: '站长口令（同留言板）', 'aria-label': '站长口令（同留言板）', dataset: { clipboardPrivate: 'true' } });
+  return h('form', { class: 'setting-actions', onsubmit: async e => {
+    e.preventDefault();
+    const value = field.value; field.value = '';
+    if (!isViewInactive(ctx) && value) await reopen(value);
+  } }, field, h('button', { type: 'submit', class: 'btn' }, '验证站长口令'));
+}
+
+export async function networkView(root, _m, _q, ctx, secret = '') {
+  const reopen = value => { root.replaceChildren(); return networkView(root, _m, _q, ctx, value); };
   const page = h('div', { class: 'page settings-page' }, pageTitle('网络与 DoH'), loadingBox()); root.append(page);
   const [dohResult, configResult] = await Promise.allSettled([
-    jsonRequest('/doh', { signal: ctx?.signal }),
+    opsRequest('/doh', { signal: ctx?.signal }, secret),
     api.config(ctx?.signal),
   ]);
   if (isViewInactive(ctx)) return;
@@ -1659,9 +1678,9 @@ export async function networkView(root, _m, _q, ctx) {
       preferIpv6: preferIpv6.checked,
       ...extra,
     });
-    const saveDoh = (extra = {}) => jsonRequest('/doh', {
+    const saveDoh = (extra = {}) => opsRequest('/doh', {
       method: 'POST', body: JSON.stringify(dohPayload(extra)), signal: ctx?.signal,
-    });
+    }, secret);
     const actionButtons = [];
     const setBusy = (busy) => actionButtons.forEach((button) => { if (button.isConnected) button.disabled = busy; });
     const runDohAction = async (button, action, success) => {
@@ -1689,7 +1708,7 @@ export async function networkView(root, _m, _q, ctx) {
     });
     testButton.onclick = () => runDohAction(testButton, async () => {
       await saveDoh();
-      const out = await jsonRequest(`/doh/test?provider=${encodeURIComponent(select.value)}`, { signal: ctx?.signal });
+      const out = await opsRequest(`/doh/test?provider=${encodeURIComponent(select.value)}`, { signal: ctx?.signal }, secret);
       const addresses = Array.isArray(out?.addresses) ? out.addresses.map(String).filter(Boolean) : [];
       if (!addresses.length) throw new Error('测速未返回有效地址');
       return { addresses, ms: Number(out.ms) || 0 };
@@ -1709,8 +1728,9 @@ export async function networkView(root, _m, _q, ctx) {
       h('div', { class: 'setting-item' },
         h('div', { class: 'lab' }, restricted ? 'DoH 设置仅限站点管理员' : 'DoH 运维设置不可用'),
         h('div', { class: 'hint' }, restricted
-          ? '当前页面仅显示普通数据源配置。容器或反向代理部署请配置 ACCESS_PASSWORD 后再管理 DoH。'
-          : operationalErrorMessage(error, '无法读取 DoH 设置')))));
+          ? '读者可正常选择个人数据源。全站 DNS 策略由运维人员管理。'
+          : operationalErrorMessage(error, '无法读取 DoH 设置')),
+        (dohResult.value?.opsLogin || error.opsLogin) ? opsForm(ctx, reopen) : null)));
   }
 
   if (configResult.status === 'fulfilled' && configResult.value && typeof configResult.value === 'object') {
@@ -1731,10 +1751,11 @@ export async function networkView(root, _m, _q, ctx) {
   page.replaceChildren(pageTitle('网络与 DoH'), ...sections);
 }
 
-export async function logsView(root, _m, query, ctx) {
+export async function logsView(root, _m, query, ctx, secret = '') {
+  const reopen = value => { root.replaceChildren(); return logsView(root, _m, query, ctx, value); };
   const page = h('div', { class: 'page page-medium' }, pageTitle('运行日志'), loadingBox()); root.append(page);
   try {
-    const data = await jsonRequest(`/logs?limit=${Math.max(20, Math.min(500, Number(query.get('limit')) || 200))}`, { signal: ctx?.signal });
+    const data = await opsRequest(`/logs?limit=${Math.max(20, Math.min(500, Number(query.get('limit')) || 200))}`, { signal: ctx?.signal }, secret);
     if (isViewInactive(ctx)) return;
     const logs = Array.isArray(data?.logs) ? data.logs : [];
     const pre = h('pre', { class: 'log-viewer' }, logs
@@ -1758,7 +1779,7 @@ export async function logsView(root, _m, query, ctx) {
     clearButton.onclick = async () => {
       clearButton.disabled = true;
       try {
-        await jsonRequest('/logs', { method: 'DELETE', signal: ctx?.signal });
+        await opsRequest('/logs', { method: 'DELETE', signal: ctx?.signal }, secret);
         if (!isViewInactive(ctx)) {
           pre.textContent = '';
           toast('运行日志已清空');
@@ -1773,7 +1794,8 @@ export async function logsView(root, _m, query, ctx) {
       copyButton, clearButton), pre);
   } catch (error) {
     if (!isViewInactive(ctx) && !isAbort(error)) {
-      page.replaceChildren(pageTitle('运行日志'), errorBox(operationalErrorMessage(error, '无法读取运行日志')));
+      page.replaceChildren(pageTitle('运行日志'), errorBox(operationalErrorMessage(error, '无法读取运行日志')),
+        ...(error.opsLogin ? [opsForm(ctx, reopen)] : []));
     }
   }
 }
