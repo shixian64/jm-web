@@ -1635,6 +1635,15 @@ function opsRequest(path, options, secret) {
     headers: { 'Content-Type': 'application/json', ...(secret ? { 'X-JMW-Ops': secret } : {}) } });
 }
 
+// Re-render the current route: its abort controller cancels outstanding requests,
+// the authenticated DOM is removed, and the replacement view receives no credential.
+function opsExit(ctx, secret) {
+  if (!secret) return null;
+  return h('button', { type: 'button', class: 'btn ghost', onclick: () => {
+    if (!isViewInactive(ctx)) ctx.refresh();
+  } }, '退出管理');
+}
+
 function opsForm(ctx, reopen) {
   const field = h('input', { type: 'password', class: 'input', autocomplete: 'off', required: true,
     maxlength: 256, placeholder: '站长口令（同留言板）', 'aria-label': '站长口令（同留言板）', dataset: { clipboardPrivate: 'true' } });
@@ -1708,6 +1717,7 @@ export async function networkView(root, _m, _q, ctx, secret = '') {
     });
     testButton.onclick = () => runDohAction(testButton, async () => {
       await saveDoh();
+      if (isViewInactive(ctx)) return; // Exiting after save must not launch a DNS test.
       const out = await opsRequest(`/doh/test?provider=${encodeURIComponent(select.value)}`, { signal: ctx?.signal }, secret);
       const addresses = Array.isArray(out?.addresses) ? out.addresses.map(String).filter(Boolean) : [];
       if (!addresses.length) throw new Error('测速未返回有效地址');
@@ -1718,7 +1728,7 @@ export async function networkView(root, _m, _q, ctx, secret = '') {
       h('div', { class: 'setting-item' }, customFields),
       h('label', { class: 'setting-item setting-row toggle-row' }, h('div', null, h('div', { class: 'lab' }, '服务启动时自动恢复'), h('div', { class: 'hint' }, '关闭时本次仍可手动启用；重启 Node 服务后不会自动开启。')), autoStart),
       h('label', { class: 'setting-item setting-row toggle-row' }, h('div', null, h('div', { class: 'lab' }, '优先尝试 IPv6'), h('div', { class: 'hint' }, '开启后先查询 AAAA，再回退 A；没有可用 IPv6 路由时建议关闭。')), preferIpv6),
-      h('div', { class: 'setting-item' }, h('div', { class: 'setting-actions' }, ...actionButtons),
+      h('div', { class: 'setting-item' }, h('div', { class: 'setting-actions' }, ...actionButtons, opsExit(ctx, secret)),
         h('div', { class: 'hint' }, data.certificatePolicy || 'DoH TLS 使用 Node.js 运行时证书库。浏览器无法切换 Android 的“设备 CA”策略。'))));
   } else {
     const restricted = dohResult.status === 'fulfilled' && dohResult.value?.restricted === true;
@@ -1791,7 +1801,7 @@ export async function logsView(root, _m, query, ctx, secret = '') {
       }
     };
     page.replaceChildren(pageTitle('运行日志'), h('div', { class: 'setting-actions log-actions' },
-      copyButton, clearButton), pre);
+      copyButton, clearButton, opsExit(ctx, secret)), pre);
   } catch (error) {
     if (!isViewInactive(ctx) && !isAbort(error)) {
       page.replaceChildren(pageTitle('运行日志'), errorBox(operationalErrorMessage(error, '无法读取运行日志')),

@@ -362,7 +362,8 @@ function jsonResponse(body, status = 200) {
   assert.ok(!networkRoot.textContent.includes('保存并启用'));
 
   const ops = 'unit-feedback-password';
-  const testCtx = { signal: new AbortController().signal, isActive: () => true };
+  let refreshes = 0;
+  const testCtx = { signal: new AbortController().signal, isActive: () => true, refresh: () => { refreshes++; } };
   global.fetch = async (url, options) => {
     if (url === '/api/config') {
       assert.ok(!new Headers(options?.headers).has('X-JMW-Ops')); return jsonResponse(config);
@@ -379,14 +380,41 @@ function jsonResponse(body, status = 200) {
     await view(root, null, new URLSearchParams(), testCtx);
     const form = findByClass(root, 'setting-actions');
     assert.ok(form && !root.textContent.includes(check));
+    assert.ok(!findByText(root, '退出管理'));
     const field = form.children[0]; assert.equal(field.attributes.type, 'password');
     field.value = ops;
     await form.onsubmit({ preventDefault() {} });
     assert.equal(field.value, ''); assert.ok(root.textContent.includes(check));
     assert.ok(!root.textContent.includes(ops));
+    const before = refreshes;
+    findByText(root, '退出管理').onclick();
+    assert.equal(refreshes, before + 1);
     const fresh = new FakeElement('main');
     await view(fresh, null, new URLSearchParams(), testCtx);
     assert.ok(!fresh.textContent.includes(check));
+  }
+
+  // A save can have reached the server at exit. Its late response must not start a separate DNS test.
+  {
+    const controller = new AbortController();
+    let finishSave, probes = 0;
+    global.fetch = async (url, options) => {
+      if (url === '/api/config') return jsonResponse(config);
+      if (url === '/api/doh' && options.method === 'POST') {
+        return new Promise(resolve => { finishSave = () => resolve(jsonResponse({})); });
+      }
+      if (url === '/api/doh') return jsonResponse({ providers: [{ id: 'test', name: 'test' }] });
+      if (url.startsWith('/api/doh/test')) { probes++; return jsonResponse({ addresses: [] }); }
+      throw new Error('unexpected request');
+    };
+    const root = new FakeElement('main');
+    const ctx = { signal: controller.signal, isActive: () => !controller.signal.aborted, refresh: () => controller.abort() };
+    await networkView(root, null, null, ctx, ops);
+    const pending = findByText(root, '保存并测速').onclick();
+    assert.equal(typeof finishSave, 'function');
+    findByText(root, '退出管理').onclick();
+    finishSave(); await pending;
+    assert.equal(probes, 0);
   }
 
   global.fetch = async (url) => {
