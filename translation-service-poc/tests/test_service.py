@@ -31,7 +31,7 @@ class FakePipeline:
     def __init__(self, delay: float = 0.0):
         self.delay = delay
 
-    def process(self, source: bytes):
+    def process(self, source: bytes, *, seam_split_y: int = 0):
         if self.delay:
             time.sleep(self.delay)
         # Return a valid WebP so the result route can be tested end-to-end.
@@ -140,6 +140,36 @@ def test_empty_upload_is_rejected_before_submission(tmp_path):
         )
         assert response.status_code == 400
         assert not client.app.state.translation_manager._jobs
+
+
+def test_page_digest_is_computed_once_and_checked_before_cache(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    import service
+
+    raw = image_bytes((3, 5, 7))
+    other = image_bytes((11, 13, 17))
+    sha = hashlib.sha256(raw).hexdigest()
+    source_reads = []
+
+    def counted(data):
+        if data == raw or data == other:
+            source_reads.append(len(data))
+        return hashlib.sha256(data)
+
+    with make_client(tmp_path) as client:
+        monkeypatch.setattr(service, "hashlib", SimpleNamespace(sha256=counted))
+        url = "/v1/translate/page?waitMs=1000"
+        headers = {"Authorization": "Bearer secret", "Content-Type": "image/png"}
+        ready = client.post(url, content=raw, headers={**headers, "X-Source-SHA256": sha.upper()})
+        assert ready.status_code == 200
+        hit = client.post(url, content=raw, headers=headers)
+        assert hit.status_code == 200 and hit.json()["cacheHit"]
+        assert ready.json()["cacheKey"] == hit.json()["cacheKey"]
+        denied = client.post(url, content=other, headers={**headers, "X-Source-SHA256": sha})
+        assert denied.status_code == 400
+        assert len(client.app.state.translation_manager._jobs) == 1
+        assert source_reads == [len(raw), len(raw), len(other)]
 
 
 def test_non_ascii_bearer_is_unauthorised_not_server_error(tmp_path):
@@ -554,3 +584,104 @@ def test_zero_upload_cache_lookup_and_seam_split_key_isolation(tmp_path):
         seam_hit = client.get(f"/v1/cache/{sha}?targetLang=zh-CN&seamSplitY=96", headers=auth)
         assert seam_hit.status_code == 200
         assert seam_hit.json()["cacheKey"] == seam_done.json()["cacheKey"]
+
+@pytest.mark.parametrize("damage", ["short_result", "json_list", "other_cache_key", "missing_manifest"])
+def test_bad_cache_pair_misses_and_rebuilds_without_serving_partial_result(tmp_path, damage):
+    import hashlib
+    import json
+
+    raw = image_bytes((45, 56, 67))
+    auth = {"Authorization": "Bearer secret", "Content-Type": "image/png"}
+    lookup = "/v1/cache/" + hashlib.sha256(raw).hexdigest()
+    submit = "/v1/translate/page?waitMs=1000"
+    with make_client(tmp_path) as client:
+        ready = client.post(submit, headers=auth, content=raw).json()
+        key, url = ready["cacheKey"], ready["imageUrl"]
+        original = client.get(url, headers=auth).content
+        manifest = tmp_path / "manifests" / (key + ".json")
+        if damage == "short_result":
+            (tmp_path / "results" / (key + ".webp")).write_bytes(original[:-1])
+        elif damage == "json_list":
+            manifest.write_text("[]", encoding="utf-8")
+        elif damage == "other_cache_key":
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["cacheKey"] = "0" * 64
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+        else:
+            manifest.unlink()
+
+        assert client.get(lookup, headers=auth).status_code == 404
+        result = client.get(url, headers=auth)
+        assert result.status_code == 404
+        assert "immutable" not in result.headers.get("Cache-Control", "")
+        rebuilt = client.post(submit, headers=auth, content=raw)
+        assert rebuilt.status_code == 200 and rebuilt.json()["cacheKey"] == key
+        assert not rebuilt.json().get("cacheHit")
+        assert client.get(url, headers=auth).content == original
+        assert client.get(lookup, headers=auth).json()["cacheHit"] is True
+
+
+def test_legacy_manifest_size_supports_zero_upload_probe_without_webp_read(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    raw = image_bytes()
+    auth = {"Authorization": "Bearer secret", "Content-Type": "image/png"}
+    with make_client(tmp_path) as client:
+        ready = client.post("/v1/translate/page?waitMs=1000", headers=auth, content=raw).json()
+        key = ready["cacheKey"]
+        manifest = tmp_path / "manifests" / (key + ".json")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        assert data.pop("outputBytes") == data["stats"]["output_bytes"]
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        result = tmp_path / "results" / (key + ".webp")
+        original_open = Path.open
+        def no_result_open(path, *args, **kwargs):
+            assert path != result, "metadata probe must not open the image body"
+            return original_open(path, *args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", no_result_open)
+            r = client.get("/v1/cache/" + hashlib.sha256(raw).hexdigest(), headers=auth)
+            assert r.status_code == 200 and r.json()["cacheHit"]
+        assert client.get(ready["imageUrl"], headers=auth).content == result.read_bytes()
+
+@pytest.mark.parametrize("failure_stage", ["detect", "process"])
+def test_failed_seam_does_not_retry_as_full_page_or_publish_cache(tmp_path, failure_stage):
+    import hashlib
+    from pipeline import TranslationPipeline
+
+    attempts = []
+    class DetectorFailure(TranslationPipeline):
+        def _get_ocr(self):
+            return None  # detector is stubbed; no model download or startup
+
+        def _detect(self, arr, seam_split_y=0):
+            attempts.append(seam_split_y)
+            if seam_split_y:
+                raise TypeError("injected detector failure")
+            return []
+
+    class RendererFailure(FakePipeline):
+        def process(self, source, *, seam_split_y=0):
+            attempts.append(seam_split_y)
+            if seam_split_y:
+                raise TypeError("injected render failure")
+            return super().process(source)
+
+    pipe = DetectorFailure() if failure_stage == "detect" else RendererFailure()
+    config = ServiceConfig(cache_dir=tmp_path, workers=1, inline_wait_ms=1000, service_token="secret")
+    manager = TranslationJobManager(config, pipeline=pipe)
+    raw = image_bytes()
+    cache = "/v1/cache/" + hashlib.sha256(raw).hexdigest()
+    auth = {"Authorization": "Bearer secret", "Content-Type": "image/png"}
+    with TestClient(create_app(config=config, manager=manager)) as client:
+        seam = client.post("/v1/translate/page?waitMs=1000&seamSplitY=16", content=raw, headers=auth)
+        assert seam.status_code == 502, (seam.json(), attempts)
+        assert attempts == [16]
+        assert client.get(cache + "?seamSplitY=16", headers=auth).status_code == 404
+        assert not list(manager.results_dir.glob("*.webp"))
+        assert not list(manager.manifests_dir.glob("*.json"))
+        page = client.post("/v1/translate/page?waitMs=1000", content=raw, headers=auth)
+        assert page.status_code == 200 and attempts == [16, 0]
+        assert client.get(cache, headers=auth).json()["cacheHit"]
+        assert client.get(cache + "?seamSplitY=16", headers=auth).status_code == 404

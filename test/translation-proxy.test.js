@@ -634,6 +634,16 @@ async function main() {
       assert.strictEqual(missRes.status, 404);
       assert.strictEqual(missRes.headers['Cache-Control'], 'no-store');
 
+      const v7 = 'fast-t2s-ppocrv5-v7';
+      const v8 = 'fast-t2s-ppocrv5-v8';
+      const { readFileSync } = require('node:fs');
+      const path = require('node:path');
+      const literal = (file, pattern) => readFileSync(path.join(__dirname, '..', file), 'utf8').match(pattern)?.[1];
+      const readerTag = literal('public/js/reader.js', /const TRANSLATION_CACHE_TAG = '([^']+)'/);
+      const engineTag = literal('translation-service-poc/pipeline.py', /^PIPELINE_VERSION = "([^"]+)"/m);
+      assert.ok(engineTag);
+      assert.equal(readerTag, engineTag, 'reader cache tag must identify the shipped OCR producer');
+      let producer = v8, edits = 2;
       service.capture.onGet = (url, res) => {
         if (url.startsWith('/v1/cache/')) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -641,7 +651,7 @@ async function main() {
             status: 'ready',
             cacheHit: true,
             imageUrl: `/v1/results/${resultKey}.webp`,
-            stats: { edits: 2, seam_rects: [[76, 68, 324, 116]] },
+            stats: { edits, pipeline_version: producer, seam_rects: [[null, 0, 320, 120], [76, 68, 324, 116]] },
           }));
           return;
         }
@@ -651,12 +661,57 @@ async function main() {
       const hitRes = mockRes();
       await proxy.handleCache({
         res: hitRes,
-        u: new URL(`http://local/api/translation/cache?sourceSha256=${validSha}&seamSplitY=96&skipUnchanged=1&v=v6`),
+        u: new URL(`http://local/api/translation/cache?sourceSha256=${validSha}&seamSplitY=96&skipUnchanged=1&v=${v8}`),
       });
       assert.strictEqual(hitRes.status, 200);
       assert.strictEqual(hitRes.headers['Cache-Control'], 'private, max-age=86400, immutable');
       assert.strictEqual(hitRes.headers['X-Translation-Seam-Rects'], '76,68,324,116');
       assert.deepStrictEqual(hitRes.body, WEBP);
+
+      // Roll-forward, rollback and unknown versions: display the result now, but do
+      // not let a browser keep it under a different OCR version's URL for 24 hours.
+      for (const count of [0, 2]) {
+        edits = count;
+        for (const [requested, actual, immutable] of [
+          [v8, v7, false], [v7, v8, false], [v8, undefined, false],
+          ['', v8, false], [v8, v8, true],
+        ]) {
+          producer = actual;
+          const res = mockRes();
+          await proxy.handleCache({ res, u: new URL(
+            `http://local/api/translation/cache?sourceSha256=${validSha}&skipUnchanged=1&v=${requested}`) });
+          assert.equal(res.status, edits === 0 ? 204 : 200);
+          assert.equal(res.headers['Cache-Control'], immutable ? 'private, max-age=86400, immutable' : 'no-store',
+            `requested=${requested} producer=${actual} edits=${edits}`);
+          assert.deepEqual(res.body, edits === 0 ? Buffer.alloc(0) : WEBP);
+        }
+      }
+      edits = 2;
+      producer = v8;
+
+      // Warmup needs admission/cache state, not the bytes of a finished job.
+      const before = service.capture.gets.length;
+      const cached = mockRes();
+      await proxy.handleCache({ res: cached, u: new URL(
+        `http://local/api/translation/cache?sourceSha256=${validSha}&statusOnly=1&v=v8`) });
+      assert.equal(service.capture.gets.length, before + 1, 'warm cache hit must not fetch the result WebP');
+      assert.equal(cached.status, 200);
+      assert.deepStrictEqual(JSON.parse(cached.body), { status: 'ready' });
+      assert.equal(cached.headers['Cache-Control'], 'no-store');
+      assert.ok(!service.capture.gets.at(-1).url.includes('statusOnly'));
+
+      service.capture.onPost = (_record, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ready', imageUrl: `/v1/results/${resultKey}.webp`, stats: { edits: 1 } }));
+      };
+      const raced = mockRes();
+      await proxy.handle({ req: mockReq(WEBP, { 'content-type': 'image/webp' }), res: raced,
+        u: new URL('http://local/api/translation/page?statusOnly=1&waitMs=0'), clientKey: 'warm' });
+      assert.equal(service.capture.gets.length, before + 1, 'ready upload must not fetch the result WebP');
+      assert.deepStrictEqual(JSON.parse(raced.body), { status: 'ready' });
+      assert.equal(raced.headers['Cache-Control'], 'no-store');
+      assert.ok(!service.capture.posts.at(-1).url.includes('statusOnly'));
+
     }
 
     console.log('translation proxy admission/deadline/safety all pass');

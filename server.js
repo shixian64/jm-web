@@ -2066,9 +2066,9 @@ async function api(req, res, u, requestSignal) {
   const route = u.pathname.replace(/^\/api/, '');
   const q = u.searchParams;
   // /api/auth 在口令验证前调用；/api/img 只依赖站点门禁和服务端图片白名单。
-  // 两者都不创建 JM Session，避免首屏并发图片生成大量空 jmw_sid 文件。
+  // 翻译缓存探测也不依赖 JM 登录态；并发探测不应生成空 jmw_sid 文件。
   const stateless = route === '/auth' || route === '/img'
-    || route === '/translation/page' || route === '/translation/job'
+    || route === '/translation/page' || route === '/translation/job' || route === '/translation/cache'
     || route === '/analytics' || route === '/analytics/event';
   const jar = stateless ? { cookiesByOrigin: {}, user: null, apiHost: '' } : ensureJar(req, res);
   if (route === '/me') ensureVisitor(req, res);

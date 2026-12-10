@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -66,6 +67,10 @@ RASTER_MIMES = frozenset(
 
 class QueueFullError(RuntimeError):
     """Raised when the bounded service queue cannot accept another page."""
+
+
+class SourceDigestMismatch(ValueError):
+    """Caller-supplied digest does not match the uploaded bytes."""
 
 
 class UploadAdmissionGate:
@@ -226,10 +231,6 @@ class TranslationJobManager:
         encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
-    def _cache_key(self, source: bytes, target_lang: str, seam_split_y: int = 0) -> tuple[str, str]:
-        source_sha = hashlib.sha256(source).hexdigest()
-        return self._cache_key_for_sha(source_sha, target_lang, seam_split_y), source_sha
-
     def lookup(self, source_sha: str, metadata: dict[str, str]) -> dict[str, Any] | None:
         """Probe disk cache or active in-flight job by source SHA-256 without uploading image bytes."""
         normalized_sha = str(source_sha or "").strip().lower()
@@ -247,22 +248,34 @@ class TranslationJobManager:
                 return self.snapshot(existing)
         return None
 
-    def _read_cached(self, cache_key: str, source_sha: str, metadata: dict[str, str]) -> dict[str, Any] | None:
-        output_path = self.result_path(cache_key)
-        manifest_path = self.manifest_path(cache_key)
+    def cached_result_info(self, cache_key: str) -> tuple[dict[str, Any], os.stat_result] | None:
+        """Validate the manifest/result pair without loading the WebP on a cache probe."""
         try:
-            if not output_path.is_file() or output_path.stat().st_size <= 0 or not manifest_path.is_file():
+            result_stat = self.result_path(cache_key).stat()
+            if not stat.S_ISREG(result_stat.st_mode) or result_stat.st_size <= 0:
                 return None
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if (
-                manifest.get("status") != "ready"
-                or manifest.get("sourceSha256") != source_sha
-                or manifest.get("pipelineVersion") != self.pipeline_version
-            ):
+            manifest = json.loads(self.manifest_path(cache_key).read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or manifest.get("status") != "ready" or manifest.get("cacheKey") != cache_key:
                 return None
-            stats = manifest.get("stats") if isinstance(manifest.get("stats"), dict) else None
+            expected = manifest.get("outputBytes")
+            if "outputBytes" not in manifest:
+                # Manifests predating outputBytes record the encoder size in PipelineStats.
+                stats = manifest.get("stats")
+                expected = stats.get("output_bytes") if isinstance(stats, dict) else None
+            if type(expected) is not int or expected != result_stat.st_size:
+                return None
+            return manifest, result_stat
         except (OSError, ValueError, TypeError):
             return None
+
+    def _read_cached(self, cache_key: str, source_sha: str, metadata: dict[str, str]) -> dict[str, Any] | None:
+        entry = self.cached_result_info(cache_key)
+        if entry is None:
+            return None
+        manifest, _ = entry
+        if manifest.get("sourceSha256") != source_sha or manifest.get("pipelineVersion") != self.pipeline_version:
+            return None
+        stats = manifest.get("stats") if isinstance(manifest.get("stats"), dict) else None
         return {
             "status": "ready",
             "cacheKey": cache_key,
@@ -276,7 +289,11 @@ class TranslationJobManager:
     def submit(self, source: bytes, metadata: dict[str, str]) -> dict[str, Any]:
         target_lang = metadata.get("targetLang", "zh-CN")
         seam_split_y = int(metadata.get("seamSplitY") or "0")
-        cache_key, source_sha = self._cache_key(source, target_lang, seam_split_y)
+        source_sha = hashlib.sha256(source).hexdigest()
+        supplied_sha = metadata.get("sourceSha256")
+        if supplied_sha and supplied_sha != source_sha:
+            raise SourceDigestMismatch
+        cache_key = self._cache_key_for_sha(source_sha, target_lang, seam_split_y)
         with self._lock:
             cached = self._read_cached(cache_key, source_sha, metadata)
             if cached is not None:
@@ -321,10 +338,7 @@ class TranslationJobManager:
         try:
             seam_split_y = int(job.metadata.get("seamSplitY") or "0")
             if seam_split_y > 0:
-                try:
-                    output, stats = self.pipeline.process(job.source, seam_split_y=seam_split_y)
-                except TypeError:
-                    output, stats = self.pipeline.process(job.source)
+                output, stats = self.pipeline.process(job.source, seam_split_y=seam_split_y)
             else:
                 output, stats = self.pipeline.process(job.source)
             self._write_cache(job, output, stats)
@@ -357,6 +371,7 @@ class TranslationJobManager:
             "targetLang": job.metadata.get("targetLang", "zh-CN"),
             "metadata": job.metadata,
             "stats": stats_dict,
+            "outputBytes": len(output),
             "completedAt": time.time(),
         }
         # os.replace is atomic on the same filesystem.  Separate temporary
@@ -764,9 +779,6 @@ def create_app(
             source = await _read_limited(request, service_config.max_upload_bytes, service_config.upload_timeout_seconds)
         finally:
             upload_gate.release()
-        supplied_sha = metadata.get("sourceSha256")
-        if supplied_sha and supplied_sha != hashlib.sha256(source).hexdigest():
-            raise HTTPException(status_code=400, detail="sourceSha256 与请求体不一致")
         wait_ms_raw = request.query_params.get("waitMs")
         try:
             wait_ms = service_config.inline_wait_ms if wait_ms_raw is None else max(0, min(5000, int(wait_ms_raw)))
@@ -774,6 +786,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="waitMs 参数无效")
         try:
             submission = service_manager.submit(source, metadata)
+        except SourceDigestMismatch:
+            raise HTTPException(status_code=400, detail="sourceSha256 与请求体不一致")
         except QueueFullError:
             return JSONResponse(
                 status_code=429,
@@ -853,11 +867,12 @@ def create_app(
         guard(request)
         if not KEY_RE.fullmatch(cache_key):
             raise HTTPException(status_code=404, detail="结果不存在")
-        path = service_manager.result_path(cache_key)
-        if not path.is_file():
-            raise HTTPException(status_code=404, detail="结果不存在")
+        entry = service_manager.cached_result_info(cache_key)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="结果不存在", headers={"Cache-Control": "no-store"})
         return FileResponse(
-            path,
+            service_manager.result_path(cache_key),
+            stat_result=entry[1],
             media_type="image/webp",
             headers={
                 "Cache-Control": f"private, max-age={service_config.result_max_age_seconds}, immutable",

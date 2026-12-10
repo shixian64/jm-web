@@ -176,24 +176,47 @@ export function recommendedDecodeConcurrency({ deviceMemory, memoryOptimized = f
   return 3;
 }
 
-const TRANSLATION_CACHE_TAG = 'v7';
+const TRANSLATION_CACHE_TAG = 'fast-t2s-ppocrv5-v8';
+
+// Warmup and visible translation may share a raw page. Key only by immutable Blob identity.
+const pageDigests = new WeakMap();
 
 export async function blobSha256Hex(blob) {
   if (!(blob instanceof Blob) || !blob.size || typeof blob.arrayBuffer !== 'function') return '';
+  const existing = pageDigests.get(blob);
+  if (existing) return existing;
   const subtle = globalThis.crypto?.subtle;
   if (!subtle || typeof subtle.digest !== 'function') return '';
-  try {
+  const pending = Promise.resolve().then(async () => {
     const buffer = await blob.arrayBuffer();
     const digest = await subtle.digest('SHA-256', buffer);
     const bytes = new Uint8Array(digest);
+    if (bytes.length !== 32) throw new Error('Invalid SHA-256 digest length');
     let hex = '';
-    for (let i = 0; i < bytes.length; i++) {
-      hex += bytes[i].toString(16).padStart(2, '0');
-    }
-    return hex.length === 64 ? hex : '';
-  } catch (_) {
+    for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
+    return hex;
+  }).catch(() => {
+    pageDigests.delete(blob); // A temporary read failure must not poison future requests.
     return '';
-  }
+  });
+  pageDigests.set(blob, pending);
+  return pending;
+}
+
+// Reading the latest page, rendering the patch and publishing it form one transaction.
+export function createSeamPatchQueue() {
+  const tails = new Map();
+  return function patchPage(idx, read, render, publish) {
+    const previous = tails.get(idx) || Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      const base = read();
+      if (!base) return;
+      const patched = await render(base);
+      if (patched && read() === base) publish(patched);
+    });
+    tails.set(idx, task);
+    return task.finally(() => { if (tails.get(idx) === task) tails.delete(idx); });
+  };
 }
 
 export function parseSeamRectsHeader(headerValue, maxWidth, maxHeight) {
@@ -203,8 +226,10 @@ export function parseSeamRectsHeader(headerValue, maxWidth, maxHeight) {
   if (!raw || !w || !h) return [];
   const rects = [];
   for (const part of raw.split(';')) {
-    const nums = part.split(',').map((s) => Number.parseInt(s.trim(), 10));
-    if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) continue;
+    const fields = part.split(',').map((s) => s.trim());
+    if (fields.length !== 4 || fields.some((s) => !/^-?\d+$/.test(s))) continue;
+    const nums = fields.map(Number);
+    if (!nums.every(Number.isSafeInteger)) continue;
     const x0 = Math.max(0, Math.min(w, nums[0]));
     const y0 = Math.max(0, Math.min(h, nums[1]));
     const x1 = Math.max(0, Math.min(w, nums[2]));
@@ -406,10 +431,13 @@ export function mountReader(root, photoId, query, options = {}) {
   const decodeQueue = new Map(); // idx -> 进行中的解码 Promise（并发去重 + 复用）
   const retiredObjectUrls = new Set();
   const warmedTranslationPages = new Set();
+  const warmingTranslationPages = new Map(); // page index -> owner for this speculative attempt
   const decodedBaseBlobs = new Map();
   const activeTranslatedBlobs = new Map();
   const translatedReadyPages = new Set();
   const completedSeams = new Set();
+  const queueSeamPatch = createSeamPatchQueue();
+  const pageTranslationOwners = new Map(); // idx -> one task from enqueue through final job result
   const pendingTranslationTasks = new Map();
   const MAX_TRANSLATION_CONCURRENCY = 2;
   let activeTranslations = 0;
@@ -1114,6 +1142,7 @@ export function mountReader(root, photoId, query, options = {}) {
     state.destroyed = true;
     sourceRefreshSeq++;
     imageController.abort();
+    warmingTranslationPages.clear();
     abortController.abort();
     body.classList.remove('reading', 'no-tab');
     disconnectScrollObserver();
@@ -1149,6 +1178,7 @@ export function mountReader(root, photoId, query, options = {}) {
     hint.classList.remove('show');
     decodeQueue.clear();
     warmedTranslationPages.clear();
+    pageTranslationOwners.clear();
     pendingTranslationTasks.clear();
     decodedBaseBlobs.clear();
     activeTranslatedBlobs.clear();
@@ -1266,30 +1296,22 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     activeImageShunt = requestedShunt;
 
-    // 配置是本机请求，正常应在毫秒级完成；设置上限避免异常时再次阻塞首图。
-    const config = await Promise.race([
-      translationConfigPromise,
-      new Promise((resolve) => setTimeout(() => resolve(null), 500)),
-    ]);
-    if (state.destroyed || signal.aborted) return;
-    if (config) {
-      state.translationAvailable = config?.translation?.available === true;
-    } else {
-      translationConfigPromise.then((lateConfig) => {
-        if (state.destroyed || signal.aborted || !lateConfig) return;
-        const available = lateConfig?.translation?.available === true;
-        if (state.translationAvailable !== available) {
-          state.translationAvailable = available;
-          refreshCompareButton();
-          settingsUI.refresh();
-          if (available && setting.readTranslationEnabled === true) {
-            for (const [k, baseBlob] of decodedBaseBlobs) {
-              enqueuePageTranslation(k, baseBlob, imageGeneration, imageSourceVersion, imageController.signal);
-            }
-          }
+    // 首图不依赖翻译能力；配置晚于解码时，只补排仍在当前章节的原图。
+    translationConfigPromise.then((config) => {
+      if (state.destroyed || signal.aborted || !config) return;
+      const available = config.translation?.available === true;
+      if (state.translationAvailable === available) return;
+      state.translationAvailable = available;
+      refreshCompareButton();
+      settingsUI.refresh();
+      if (available && setting.readTranslationEnabled === true) {
+        for (const [k, baseBlob] of decodedBaseBlobs) {
+          enqueuePageTranslation(k, baseBlob, imageGeneration, imageSourceVersion, imageController.signal, true);
         }
-      });
-    }
+        // 先登记整批已解码页，再按当前视口选取；Map 的插入顺序可能还是上一屏。
+        pumpTranslationQueue();
+      }
+    });
 
     // 章节图片已就绪时立即挂载首屏；详情只负责标题、封面和章节抽屉，后台无损补齐，不再二次全量重建 DOM。
     container.querySelector('.r-loading')?.remove();
@@ -1409,9 +1431,13 @@ export function mountReader(root, photoId, query, options = {}) {
 
   function restartImagePipeline({ reuseDecoded = false } = {}) {
     imageController.abort();
+    warmingTranslationPages.clear();
     imageController = new AbortController();
     imageGeneration++;
     decodeQueue.clear();
+    pendingTranslationTasks.clear();
+    pageTranslationOwners.clear();
+    pages.querySelectorAll('.slot[data-translating]').forEach((s) => { delete s.dataset.translating; });
     if (reuseDecoded) {
       // 仅调整预加载窗口时，已验证的图片仍然有效；给它们换代，避免当前页闪烁。
       for (const rec of state.decoded.values()) {
@@ -1427,18 +1453,17 @@ export function mountReader(root, photoId, query, options = {}) {
       // 分流变更或翻译开关切换后，重置后台翻译与接缝状态。
       imageSourceVersion++;
       warmedTranslationPages.clear();
-      pendingTranslationTasks.clear();
       decodedBaseBlobs.clear();
       activeTranslatedBlobs.clear();
       translatedReadyPages.clear();
       completedSeams.clear();
-      pages.querySelectorAll('.slot[data-translating]').forEach((s) => { delete s.dataset.translating; });
       clearRawCache();
     }
   }
 
   function refreshPrefetchWindow() {
     if (state.destroyed || !state.images.length) return;
+    const interrupted = [...pageTranslationOwners.values()];
     restartImagePipeline({ reuseDecoded: true });
     const generation = imageGeneration;
     if (isPagedMode()) {
@@ -1447,6 +1472,11 @@ export function mountReader(root, photoId, query, options = {}) {
       });
     }
     prefetchAround(state.cur);
+    for (const { idx, blob } of interrupted) {
+      if (decodedBaseBlobs.get(idx) === blob) {
+        enqueuePageTranslation(idx, blob, generation, imageSourceVersion, imageController.signal);
+      }
+    }
   }
 
   async function refreshImageShunt(shunt) {
@@ -1585,94 +1615,90 @@ export function mountReader(root, photoId, query, options = {}) {
     return true;
   }
 
-  function markPageTranslationSettled(idx, generation, sourceVersion, imageSignal) {
-    setSlotTranslating(idx, false);
-    if (state.destroyed || signal.aborted || imageSignal?.aborted
+  function finishPageTranslation(task, outcome) {
+    const { idx, generation, sourceVersion, imageSignal } = task;
+    if (pageTranslationOwners.get(idx) !== task) return;
+    pageTranslationOwners.delete(idx);
+    if (state.destroyed || signal.aborted || imageSignal.aborted || decodedBaseBlobs.get(idx) !== task.blob
         || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
+    setSlotTranslating(idx, false);
+    if (outcome.kind !== 'unchanged' && !(outcome.kind === 'ready'
+        && applyTranslatedBlob(idx, outcome.blob, generation, sourceVersion))) return;
     translatedReadyPages.add(idx);
     maybeScheduleNeighborSeams(idx, generation, sourceVersion, imageSignal);
   }
 
-  /**
-   * 解扰原图 0ms 立即挂载上屏，翻译在后台视口优先队列中执行并在返回后无感原位热替换。
-   */
-  function pollTranslationJob(jobId, idx, generation, sourceVersion, imageSignal, initialDelayMs = 800, onResult = null) {
-    if (!jobId || !/^[0-9a-f]{16,64}$/i.test(String(jobId))) {
-      setSlotTranslating(idx, false);
-      return;
-    }
-    const deadline = Date.now() + 15000;
-    const step = async (delayMs) => {
-      await new Promise((resolve) => {
-        const t = setTimeout(resolve, Math.max(250, Math.min(2000, Number(delayMs) || 800)));
-        imageSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
-      });
-      if (state.destroyed || signal.aborted || imageSignal.aborted
-          || generation !== imageGeneration || sourceVersion !== imageSourceVersion
-          || setting.readTranslationEnabled !== true || Date.now() >= deadline) {
-        setSlotTranslating(idx, false);
-        return;
-      }
-      try {
+  function waitForTranslationDelay(ms, imageSignal) {
+    return new Promise((resolve) => {
+      if (imageSignal.aborted) return resolve();
+      const done = () => {
+        clearTimeout(timer);
+        imageSignal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      imageSignal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  function pollTranslationJob(jobId, generation, sourceVersion, imageSignal, initialDelayMs, isWanted, isForeground) {
+    const skip = { kind: 'skip' };
+    if (!/^[0-9a-f]{16,64}$/i.test(String(jobId))) return Promise.resolve(skip);
+    const started = Date.now();
+    // Accepted foreground pages can outlive the normal prefetch window on a busy worker.
+    const withinBudget = () => {
+      const age = Date.now() - started;
+      return age < 15000 || (age < 60000 && isForeground());
+    };
+    const active = () => !state.destroyed && !signal.aborted && !imageSignal.aborted && isWanted()
+      && generation === imageGeneration && sourceVersion === imageSourceVersion && setting.readTranslationEnabled === true;
+    return (async () => {
+      let delay = initialDelayMs;
+      while (active() && withinBudget()) {
+        const interval = Date.now() - started >= 15000 ? 2000 : Math.max(250, Math.min(2000, Number(delay) || 800));
+        await waitForTranslationDelay(interval, imageSignal);
+        if (!active() || !withinBudget()) break;
         const res = await fetch(`/api/translation/job?jobId=${encodeURIComponent(jobId)}&skipUnchanged=1`, {
           credentials: 'same-origin',
           headers: { 'X-JMW-Data-Source': selectedDataSource() },
           signal: imageSignal,
         });
-        if (state.destroyed || imageSignal.aborted || generation !== imageGeneration || sourceVersion !== imageSourceVersion) {
-          setSlotTranslating(idx, false);
-          return;
+        if (!active() || !withinBudget()) {
+          try { await res.body?.cancel(); } catch (_) {}
+          break;
         }
-        if (res.status === 204) {
-          if (onResult) onResult(null, '');
-          else markPageTranslationSettled(idx, generation, sourceVersion, imageSignal);
-          return;
-        }
+        if (res.status === 204) return { kind: 'unchanged' };
         if (res.status === 202) {
           const info = await res.json().catch(() => null);
-          if (Date.now() < deadline) return step(info?.pollAfterMs || 900);
-          setSlotTranslating(idx, false);
-          return;
-        }
-        if (!res.ok) {
-          await res.arrayBuffer().catch(() => {});
-          setSlotTranslating(idx, false);
-          return;
+          delay = info?.pollAfterMs || 900;
+          continue;
         }
         const ct = String(res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
-        if (ct !== 'image/webp') {
-          await res.arrayBuffer().catch(() => {});
-          setSlotTranslating(idx, false);
-          return;
+        if (!res.ok || ct !== 'image/webp') {
+          try { await res.body?.cancel(); } catch (_) {}
+          break;
         }
-        const seamHeader = res.headers.get('x-translation-seam-rects') || '';
-        const webp = await res.blob();
-        if (!webp.size || state.destroyed || imageSignal.aborted
-            || generation !== imageGeneration || sourceVersion !== imageSourceVersion
-            || setting.readTranslationEnabled !== true) {
-          setSlotTranslating(idx, false);
-          return;
-        }
-        if (onResult) {
-          onResult(webp, seamHeader);
-        } else {
-          applyTranslatedBlob(idx, webp, generation, sourceVersion);
-          markPageTranslationSettled(idx, generation, sourceVersion, imageSignal);
-        }
-      } catch (_) {
-        setSlotTranslating(idx, false);
+        const blob = await res.blob();
+        if (blob.size && active()) return { kind: 'ready', blob, seamRects: res.headers.get('x-translation-seam-rects') || '' };
+        break;
       }
-    };
-    void step(initialDelayMs);
+      return skip;
+    })().catch(() => skip);
   }
 
   async function requestTranslationWithCacheProbe({
-    blob, idx, generation, sourceVersion, imageSignal, seamSplitY = 0, onAsyncResult = null,
+    blob, idx, generation, sourceVersion, imageSignal, seamSplitY = 0, isWanted = () => true, retrySha = undefined,
   }) {
     if (!(blob instanceof Blob) || !blob.size) return { kind: 'skip' };
     if (state.translationAvailable !== true || setting.readTranslationEnabled !== true) return { kind: 'skip' };
-    const sha = await blobSha256Hex(blob);
+    const afterBusy = retrySha !== undefined;
+    const stillCurrent = () => isWanted() && !seamSplitY && state.cur === idx && !state.destroyed
+      && !signal.aborted && !imageSignal.aborted && setting.readTranslationEnabled === true
+      && generation === imageGeneration && sourceVersion === imageSourceVersion
+      && decodedBaseBlobs.get(idx) === blob && !translatedReadyPages.has(idx);
+    const sha = afterBusy ? retrySha : await blobSha256Hex(blob);
     assertImageActive(generation, imageSignal);
+    if (!isWanted()) return { kind: 'skip' };
 
     if (sha) {
       const cacheQuery = new URLSearchParams({
@@ -1691,12 +1717,20 @@ export function mountReader(root, photoId, query, options = {}) {
           signal: imageSignal,
         });
         assertImageActive(generation, imageSignal);
+        if (!isWanted() || (afterBusy && !stillCurrent())) {
+          try { await probe.body?.cancel(); } catch (_) {}
+          return { kind: 'skip' };
+        }
         if (probe.status === 204) return { kind: 'unchanged' };
+        if (probe.status === 401) {
+          // The upload uses the same access cookie as this probe.
+          try { await probe.body?.cancel(); } catch (_) {}
+          return { kind: 'skip' };
+        }
         if (probe.status === 202) {
           const queued = await probe.json().catch(() => null);
           if (queued?.jobId) {
-            pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 700, onAsyncResult);
-            return { kind: 'queued' };
+            return { kind: 'queued', result: pollTranslationJob(queued.jobId, generation, sourceVersion, imageSignal, queued.pollAfterMs || 700, isWanted, stillCurrent) };
           }
         } else if (probe.ok) {
           const ct = String(probe.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
@@ -1711,11 +1745,14 @@ export function mountReader(root, photoId, query, options = {}) {
         } else if (probe.status !== 404) {
           await probe.arrayBuffer().catch(() => {});
         }
+        if (afterBusy && probe.status !== 404) return { kind: 'skip' };
       } catch (err) {
         if (err?.name === 'AbortError' || imageSignal.aborted) throw err;
+        if (afterBusy) return { kind: 'skip' };
       }
     }
 
+    if (!isWanted() || (afterBusy && !stillCurrent())) return { kind: 'skip' };
     const query = new URLSearchParams({
       aid: String(state.aid || ''),
       photoId: String(state.photoId || ''),
@@ -1743,12 +1780,28 @@ export function mountReader(root, photoId, query, options = {}) {
       if (response.status === 202) {
         const queued = await response.json().catch(() => null);
         if (queued?.jobId) {
-          pollTranslationJob(queued.jobId, idx, generation, sourceVersion, imageSignal, queued.pollAfterMs || 800, onAsyncResult);
-          return { kind: 'queued' };
+          return { kind: 'queued', result: pollTranslationJob(queued.jobId, generation, sourceVersion, imageSignal, queued.pollAfterMs || 800, isWanted, stillCurrent) };
         }
         return { kind: 'skip' };
       }
-      if (!response.ok || response.status === 429) {
+      // Only repeat an explicitly refused foreground job, never an ambiguous timeout.
+      if (response.status === 429 && !afterBusy && stillCurrent()) {
+        const sec = String(response.headers.get('Retry-After') || '').trim();
+        const info = await response.json().catch(() => null);
+        const delay = Math.max(500, Number(sec) * 1000, Number(info?.retryAfterMs ?? 0));
+        if (/^\d+$/.test(sec) && info?.error === 'translation_queue_full'
+            && Number.isFinite(delay) && delay <= 5000 && stillCurrent()) {
+          await waitForTranslationDelay(delay + Math.floor(Math.random() * 250), imageSignal);
+          if (stillCurrent()) {
+            // Another reader or a warmup may already have completed our page.
+            return requestTranslationWithCacheProbe({
+              blob, idx, generation, sourceVersion, imageSignal, isWanted, retrySha: sha || '',
+            });
+          }
+        }
+        return { kind: 'skip' };
+      }
+      if (!response.ok) {
         await response.arrayBuffer().catch(() => {});
         return { kind: 'skip' };
       }
@@ -1803,8 +1856,7 @@ export function mountReader(root, photoId, query, options = {}) {
     }
   }
 
-  async function patchPageWithSeamRects(pageIdx, seamBmp, rects, splitY, isTopPage, pageHeight) {
-    const activeBlob = activeTranslatedBlobs.get(pageIdx) || decodedBaseBlobs.get(pageIdx);
+  async function patchPageWithSeamRects(activeBlob, seamBmp, rects, splitY, isTopPage, pageHeight) {
     if (!(activeBlob instanceof Blob)) return null;
     const relevant = rects.filter((r) => (isTopPage ? r.y0 < splitY : r.y1 > splitY));
     if (!relevant.length) return null;
@@ -1853,53 +1905,58 @@ export function mountReader(root, photoId, query, options = {}) {
     const botHalf = Math.min(96, Math.floor(botDims.height / 2));
     const totalH = topHalf + botHalf;
     let seamBlob = null;
-    let topBmp = null;
-    let botBmp = null;
+    let canvas;
     try {
-      [topBmp, botBmp] = await Promise.all([createImageBitmap(topBase), createImageBitmap(botBase)]);
-      assertImageActive(generation, imageSignal);
-      const canvas = makeScratchCanvas(w, totalH);
+      canvas = makeScratchCanvas(w, totalH);
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
-      ctx.drawImage(topBmp, 0, topDims.height - topHalf, w, topHalf, 0, 0, w, topHalf);
-      ctx.drawImage(botBmp, 0, 0, w, botHalf, 0, topHalf, w, botHalf);
+      // Decode one page at a time. Crop after orientation is applied: the blob crop
+      // overload can use pre-rotation coordinates on EXIF-rotated images.
+      const drawEdge = async (blob, sy, height, dy) => {
+        assertImageActive(generation, imageSignal);
+        const page = await createImageBitmap(blob);
+        try {
+          assertImageActive(generation, imageSignal);
+          ctx.drawImage(page, 0, sy, w, height, 0, dy, w, height);
+        } finally {
+          page.close();
+        }
+      };
+      await drawEdge(topBase, topDims.height - topHalf, topHalf, 0);
+      await drawEdge(botBase, 0, botHalf, topHalf);
       const bandTop = Math.max(0, topHalf - 8);
       const bandRows = Math.min(16, totalH - bandTop);
       const bandData = ctx.getImageData(0, bandTop, w, bandRows);
-      if (!seamBandHasInkContrast(bandData.data, w, bandRows)) {
-        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
-        return;
-      }
-      try {
-        seamBlob = await scratchCanvasToWebp(canvas);
-      } finally {
-        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
-      }
+      if (!seamBandHasInkContrast(bandData.data, w, bandRows)) return;
+      seamBlob = await scratchCanvasToWebp(canvas);
     } catch (_) {
       return;
     } finally {
-      try { topBmp?.close?.(); } catch (_) {}
-      try { botBmp?.close?.(); } catch (_) {}
+      if (canvas) { canvas.width = 1; canvas.height = 1; }
     }
     if (!seamBlob || !seamBlob.size) return;
 
     const applySeamResult = async (resultBlob, seamRectsHeader) => {
       if (!(resultBlob instanceof Blob) || !resultBlob.size || state.destroyed || imageSignal.aborted
           || generation !== imageGeneration || sourceVersion !== imageSourceVersion) return;
-      let rects = parseSeamRectsHeader(seamRectsHeader, w, totalH);
-      if (!rects.length) {
-        rects = [{ x0: 0, y0: Math.max(0, topHalf - 48), x1: w, y1: Math.min(totalH, topHalf + 48) }];
-      }
+      const rects = parseSeamRectsHeader(seamRectsHeader, w, totalH);
+      if (!rects.length) return; // Never restore a whole untranslated strip over page edits.
       let seamBmp = null;
       try {
         seamBmp = await createImageBitmap(resultBlob);
+        if (seamBmp.width !== w || seamBmp.height !== totalH) return;
         assertImageActive(generation, imageSignal);
-        const [patchedTop, patchedBot] = await Promise.all([
-          patchPageWithSeamRects(topIdx, seamBmp, rects, topHalf, true, topDims.height),
-          patchPageWithSeamRects(botIdx, seamBmp, rects, topHalf, false, botDims.height),
+        const patch = (idx, original, isTop, height) => queueSeamPatch(idx,
+          () => !state.destroyed && !imageSignal.aborted && setting.readTranslationEnabled === true
+            && generation === imageGeneration && sourceVersion === imageSourceVersion
+            && decodedBaseBlobs.get(idx) === original ? activeTranslatedBlobs.get(idx) || original : null,
+          (base) => patchPageWithSeamRects(base, seamBmp, rects, topHalf, isTop, height),
+          (patched) => applyTranslatedBlob(idx, patched, generation, sourceVersion));
+        // Both renders borrow seamBmp; a failed sibling must not close it early.
+        await Promise.allSettled([
+          patch(topIdx, topBase, true, topDims.height),
+          patch(botIdx, botBase, false, botDims.height),
         ]);
-        if (patchedTop) applyTranslatedBlob(topIdx, patchedTop, generation, sourceVersion);
-        if (patchedBot) applyTranslatedBlob(botIdx, patchedBot, generation, sourceVersion);
       } catch (_) {
       } finally {
         try { seamBmp?.close?.(); } catch (_) {}
@@ -1907,28 +1964,33 @@ export function mountReader(root, photoId, query, options = {}) {
     };
 
     try {
-      const outcome = await requestTranslationWithCacheProbe({
+      let outcome = await requestTranslationWithCacheProbe({
         blob: seamBlob,
         idx: topIdx,
         generation,
         sourceVersion,
         imageSignal,
         seamSplitY: topHalf,
-        onAsyncResult: (webp, seamHeader) => { if (webp) void applySeamResult(webp, seamHeader); },
+        isWanted: () => decodedBaseBlobs.get(topIdx) === topBase && decodedBaseBlobs.get(botIdx) === botBase,
       });
+      if (outcome.kind === 'queued') outcome = await outcome.result;
       if (outcome.kind === 'ready' && outcome.blob) {
         await applySeamResult(outcome.blob, outcome.seamRects || '');
       }
     } catch (_) {}
   }
 
-  function enqueuePageTranslation(idx, baseBlob, generation, sourceVersion, imageSignal) {
+  function enqueuePageTranslation(idx, baseBlob, generation, sourceVersion, imageSignal, deferPump = false) {
     if (offline || state.translationAvailable !== true || setting.readTranslationEnabled !== true) return;
     if (!(baseBlob instanceof Blob) || !baseBlob.size) return;
     if (translatedReadyPages.has(idx)) return;
+    const owner = pageTranslationOwners.get(idx);
+    if (owner?.blob === baseBlob && owner.generation === generation && owner.sourceVersion === sourceVersion) return;
+    const task = { idx, blob: baseBlob, generation, sourceVersion, imageSignal };
+    pageTranslationOwners.set(idx, task);
     setSlotTranslating(idx, true);
-    pendingTranslationTasks.set(idx, { idx, blob: baseBlob, generation, sourceVersion, imageSignal });
-    pumpTranslationQueue();
+    pendingTranslationTasks.set(idx, task);
+    if (!deferPump) pumpTranslationQueue();
   }
 
   function pickNextTranslationTask() {
@@ -1940,7 +2002,7 @@ export function mountReader(root, photoId, query, options = {}) {
           || task.imageSignal.aborted || !state.decoded.has(idx)
           || idx < state.cur - radius - 1 || idx > state.cur + radius + 1) {
         pendingTranslationTasks.delete(idx);
-        setSlotTranslating(idx, false);
+        finishPageTranslation(task, { kind: 'skip' });
         continue;
       }
       const dist = Math.abs(idx - state.cur) * 2 + (idx < state.cur ? 1 : 0);
@@ -1969,17 +2031,16 @@ export function mountReader(root, photoId, query, options = {}) {
             generation: task.generation,
             sourceVersion: task.sourceVersion,
             imageSignal: task.imageSignal,
+            isWanted: () => pageTranslationOwners.get(task.idx) === task,
           });
-          if (outcome.kind === 'ready' && outcome.blob) {
-            applyTranslatedBlob(task.idx, outcome.blob, task.generation, task.sourceVersion);
-            markPageTranslationSettled(task.idx, task.generation, task.sourceVersion, task.imageSignal);
-          } else if (outcome.kind === 'unchanged') {
-            markPageTranslationSettled(task.idx, task.generation, task.sourceVersion, task.imageSignal);
-          } else if (outcome.kind !== 'queued') {
-            setSlotTranslating(task.idx, false);
+          if (outcome.kind === 'queued') {
+            // Polling an accepted job does not occupy an upload slot.
+            void outcome.result.then(result => finishPageTranslation(task, result)).catch(() => {});
+          } else {
+            finishPageTranslation(task, outcome);
           }
         } catch (_) {
-          setSlotTranslating(task.idx, false);
+          finishPageTranslation(task, { kind: 'skip' });
         } finally {
           activeTranslations = Math.max(0, activeTranslations - 1);
           pumpTranslationQueue();
@@ -2187,7 +2248,7 @@ export function mountReader(root, photoId, query, options = {}) {
     if (slot.dataset.mounted === '1' && slot.dataset.generation === String(rec.generation)
         && slot.dataset.objectUrl === targetObjectUrl) return;
     const previousObjectUrl = slot.dataset.objectUrl || '';
-    if (pendingTranslationTasks.has(idx)) slot.dataset.translating = '1';
+    if (pageTranslationOwners.has(idx)) slot.dataset.translating = '1';
     // 已挂载同代次图片收到后台译图或接缝修补更新时，直接原地切换 img.src，零白屏闪烁且不丢失翻页缩放态。
     if (slot.dataset.mounted === '1' && slot.dataset.generation === String(rec.generation)) {
       const existingImg = slot.querySelector('img');
@@ -2354,13 +2415,18 @@ export function mountReader(root, photoId, query, options = {}) {
   function warmTranslationAhead(idx, radius, generation, imageSignal) {
     if (offline || state.translationAvailable !== true || setting.readTranslationEnabled !== true) return;
     const targets = [idx + radius + 1, idx + radius + 2].filter(
-      (i) => i >= 0 && i < state.images.length && !warmedTranslationPages.has(i),
+      (i) => i >= 0 && i < state.images.length && !warmedTranslationPages.has(i) && !warmingTranslationPages.has(i),
     );
     targets.forEach((targetIdx) => {
-      warmedTranslationPages.add(targetIdx);
+      const owner = {};
+      warmingTranslationPages.set(targetIdx, owner);
+      const stillAhead = () => !state.destroyed && !imageSignal.aborted && generation === imageGeneration
+        && warmingTranslationPages.get(targetIdx) === owner && setting.readTranslationEnabled === true
+        && targetIdx > state.cur + radius && targetIdx <= state.cur + radius + 2;
       (async () => {
         try {
           const raw = await getRawBlob(targetIdx, generation, imageSignal);
+          if (!stillAhead()) return;
           let payloadBlob = raw;
           if (!isRaw(targetIdx)) {
             const dec = await decodeFromBlob(raw, Number(state.photoId), state.images[targetIdx].page, {
@@ -2369,21 +2435,30 @@ export function mountReader(root, photoId, query, options = {}) {
             });
             payloadBlob = dec.blob;
           }
-          if (state.destroyed || imageSignal.aborted || generation !== imageGeneration) return;
+          if (!stillAhead()) return;
           const sha = await blobSha256Hex(payloadBlob);
-          if (state.destroyed || imageSignal.aborted || generation !== imageGeneration) return;
-          if (sha) {
-            const cq = new URLSearchParams({
-              sourceSha256: sha, targetLang: 'zh-CN', pipeline: 'fast', skipUnchanged: '1', v: TRANSLATION_CACHE_TAG,
-            });
-            const probe = await fetch(`/api/translation/cache?${cq.toString()}`, {
-              method: 'GET',
-              credentials: 'same-origin',
-              headers: { 'X-JMW-Data-Source': selectedDataSource() },
-              signal: imageSignal,
-            });
-            await probe.arrayBuffer().catch(() => {});
-            if (probe.ok || probe.status === 204 || probe.status === 202) return;
+          if (!stillAhead()) return;
+          if (!sha) {
+            // No cache proof (e.g. HTTP without WebCrypto): leave uploading to the foreground path.
+            warmedTranslationPages.add(targetIdx);
+            return;
+          }
+          const cq = new URLSearchParams({
+            sourceSha256: sha, targetLang: 'zh-CN', pipeline: 'fast', statusOnly: '1', v: TRANSLATION_CACHE_TAG,
+          });
+          const probe = await fetch(`/api/translation/cache?${cq.toString()}`, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { 'X-JMW-Data-Source': selectedDataSource() },
+            signal: imageSignal,
+          });
+          await probe.body?.cancel().catch(() => {});
+          // Only a confirmed miss warrants uploading a page speculatively.
+          if (!stillAhead()) return;
+          if (probe.status !== 404) {
+            // Best effort: do not keep probing busy/unavailable services while scrolling.
+            warmedTranslationPages.add(targetIdx);
+            return;
           }
           const q = new URLSearchParams({
             aid: String(state.aid || ''),
@@ -2392,8 +2467,9 @@ export function mountReader(root, photoId, query, options = {}) {
             targetLang: 'zh-CN',
             pipeline: 'fast',
             waitMs: '0',
+            statusOnly: '1',
           });
-          if (sha) q.set('sourceSha256', sha);
+          q.set('sourceSha256', sha);
           const r = await fetch(`/api/translation/page?${q.toString()}`, {
             method: 'POST',
             headers: {
@@ -2403,9 +2479,12 @@ export function mountReader(root, photoId, query, options = {}) {
             body: payloadBlob,
             signal: imageSignal,
           });
-          await r.arrayBuffer().catch(() => {});
+          await r.body?.cancel().catch(() => {});
+          if (stillAhead()) warmedTranslationPages.add(targetIdx);
         } catch (_) {
-          warmedTranslationPages.delete(targetIdx);
+          // A later visit can retry. Never release a newer generation's attempt.
+        } finally {
+          if (warmingTranslationPages.get(targetIdx) === owner) warmingTranslationPages.delete(targetIdx);
         }
       })();
     });
@@ -2420,6 +2499,7 @@ export function mountReader(root, photoId, query, options = {}) {
       URL.revokeObjectURL(rec.origUrl);
     }
     state.decoded.delete(idx);
+    pageTranslationOwners.delete(idx);
     pendingTranslationTasks.delete(idx);
     decodedBaseBlobs.delete(idx);
     activeTranslatedBlobs.delete(idx);

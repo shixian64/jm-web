@@ -336,7 +336,7 @@ def test_v5_prevents_partial_radical_and_low_conf_mistranslations():
     assert astats.skipped_chars == 1
 
 
-def test_v6_large_title_tilted_box_closed_halo_serif_and_seam():
+def test_v6_large_title_tilted_box_closed_halo_serif_and_seam(monkeypatch):
     import numpy as np
     from pipeline import _detect_serif_stroke_anisotropy, _extract_enclosed_halo_ink
 
@@ -441,11 +441,20 @@ def test_v6_large_title_tilted_box_closed_halo_serif_and_seam():
                 Detection(((76.0, 72.0), (320.0, 72.0), (320.0, 114.0), (76.0, 114.0)), "不是只剩歐吉桑", 0.92),
             ]
 
+    # Inspect renderer pixels without confusing lossy WebP encoder noise with ink.
+    saved = Image.Image.save
+    def lossless_save(self, fp, format=None, **params):
+        return saved(self, fp, format=format, **{**params, "lossless": True})
+    monkeypatch.setattr(Image.Image, "save", lossless_save)
     seam_out, seam_stats = MultiStubPipeline().process(seam_buf.getvalue(), seam_split_y=96)
     assert seam_stats.eligible_detections == 1
     assert seam_stats.edits == 1
     assert len(seam_stats.seam_rects) == 1
     with Image.open(io.BytesIO(seam_out)) as seam_rend:
+        ys, xs = np.where(np.any(np.asarray(seam_rend) != np.asarray(seam_im), axis=2))
+        actual = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        assert actual[1] < 96 < actual[3]
+        assert seam_stats.seam_rects == [actual], "copy ink bounds, not the whole seven-character line"
         # Non-straddling box at y=12..52 is untouched (within WebP q95 encoding tolerance)
         assert float(np.abs(np.asarray(seam_im)[10:56, :].astype(float) - np.asarray(seam_rend)[10:56, :].astype(float)).mean()) < 1.5
 
@@ -538,3 +547,75 @@ def test_v7_condensed_banner_neighbor_bleed_baseline_and_minor_tilt():
     _, s11_stats = StubOCRPipeline(s11_det).process(s11_buf.getvalue())
     assert s11_stats.edits == 2
     assert s11_stats.skipped_chars == 0
+
+
+def test_isolated_glyph_mask_must_cover_ocr_box():
+    # Keep the pixels and OCR answer fixed: only the extent attributed to this character changes.
+    page = Image.new("RGB", (150, 150), "white")
+    font = ImageFont.truetype(str(TranslationPipeline().font_path), 25)
+    ImageDraw.Draw(page).text((75, 75), "轉", anchor="mm", font=font, fill=(20, 20, 20))
+    buf = io.BytesIO()
+    page.save(buf, format="WEBP", lossless=True)
+    src = buf.getvalue()
+    for half, expected_edits in ((45, 0), (16, 1)):
+        a, b = 75 - half, 75 + half
+        det = Detection(((a, a), (b, a), (b, b), (a, b)), "轉", .97)
+        result, stats = StubOCRPipeline(det).process(src)
+        assert (stats.candidate_chars, stats.edits, stats.skipped_chars) == (1, expected_edits, 1 - expected_edits)
+        assert (result != src) == bool(expected_edits)
+
+
+def test_exclamation_shield_keeps_only_unambiguous_ink():
+    import numpy as np
+    from pipeline import _exclamation_ink
+
+    crop = np.full((45, 640, 3), 255, np.uint8)
+    crop[12:26, 400:402] = 15
+    crop[29:32, 400:402] = 15
+    crop[12:30, 380:386] = 10  # Neighboring glyph, not part of punctuation.
+    offset, mask = _exclamation_ink(crop, 380, 400, 401, 25)
+    expected = np.zeros(crop.shape[:2], bool)
+    expected[12:26, 400:402] = expected[29:32, 400:402] = True
+    assert mask.shape[1] <= 51
+    assert np.array_equal(mask, expected[:, offset:offset + mask.shape[1]])
+    assert mask.sum() == expected.sum()
+    assert _exclamation_ink(crop, 380, 400, 390, 25) is None
+    assert _exclamation_ink(crop, 401, 400, 401, 25) is None
+    for variant in ("missing dot", "ambiguous pair", "clipped stem"):
+        bad = crop.copy()
+        if variant == "missing dot":
+            bad[29:32, 400:402] = 255
+        elif variant == "ambiguous pair":
+            bad[12:26, 395:397] = bad[29:32, 395:397] = 15
+        else:
+            bad[17, 375:401] = 0
+        assert _exclamation_ink(bad, 380, 400, 401, 25) is None
+
+
+def test_redrawn_glyph_leaves_clearance_before_exclamation():
+    """A wide OCR span ends inside the punctuation: retain both the mark and its gap."""
+    import numpy as np
+    from pipeline import _redraw_changed_glyphs
+
+    fonts = TranslationPipeline().font_family
+    source = Image.new("RGB", (120, 80), "white")
+    draw = ImageDraw.Draw(source)
+    draw.text((30, 27), "麼", fill=(20, 20, 20),
+              font=ImageFont.truetype(str(fonts["medium"]), 26), anchor="lt")
+    draw.rectangle((59, 29, 60, 41), fill="black")
+    draw.rectangle((59, 45, 60, 46), fill="black")
+    before = np.asarray(source).copy()
+    rendered = source.copy()
+    pixels = np.array(rendered)
+    counts = _redraw_changed_glyphs(
+        rendered, pixels, ((26, 22), (75, 22), (75, 57), (26, 57)),
+        "麼！", "么！", "horizontal", 25, fonts, None,
+        char_spans=((29, 61), (61, 75)), char_page_xs=(43, 60),
+    )
+    assert counts == (1, 1, 0)  # Do not obtain a gap by skipping the edit.
+    result = np.asarray(rendered)
+    assert not np.array_equal(result[25:58, 29:55], before[25:58, 29:55])
+    assert (result[25:58, 29:55, 0] < 160).sum() > 10  # Not simply erased.
+    assert (result[29:42, 59:61, 0] < 160).all()  # Stem.
+    assert (result[45:47, 59:61, 0] < 160).all()  # Dot.
+    assert not (result[22:59, 57:59, 0] < 160).any()  # Neither can touch the glyph.

@@ -1,4 +1,4 @@
-"""Fast, span-exact manga & webtoon page translation pipeline (v6).
+"""Fast, span-exact manga & webtoon page translation pipeline.
 
 Combines the unified 18,385-character ``PP-OCRv5`` mobile ONNX detector &
 recognizer (99.92% Traditional Chinese daily character coverage on 2 CPU threads)
@@ -27,15 +27,16 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 from opencc import OpenCC
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 try:
     cv2.setNumThreads(1)
@@ -62,7 +63,7 @@ else:
 
 
 LOG = logging.getLogger("translation-service.pipeline")
-PIPELINE_VERSION = "fast-t2s-ppocrv5-v7"
+PIPELINE_VERSION = "fast-t2s-ppocrv5-v8"
 TILT_DESKEW_THRESHOLD_DEG = 2.2
 _GAUSSIAN_MAD_SCALE = 0.6744897501960817
 
@@ -1837,7 +1838,7 @@ def _recognize_with_ctc_positions(
                     char_confs.append(prob_t)
                 confs.append(prob_t)
             text = "".join(chars)
-            score = float(np.mean(confs + [1e-50]))
+            score = sum(confs) / len(confs) if confs else 0.0
             results[int(indices[beg + rno])] = (text, score, tuple(xs), tuple(char_confs))
     return results
 
@@ -2481,6 +2482,94 @@ def _resolve_char_intervals_from_centers(
     return bounds
 
 
+def _looks_like_panel_fill(mask: np.ndarray, orientation: str, n_chars: int) -> bool:
+    """Reject a connected panel interior mistaken for ink across several glyphs."""
+    if n_chars < 2 or not mask.size:
+        return False
+    line = mask.T if orientation == "vertical" else mask
+    h, w = line.shape
+    # Real glyphs can be bold, clipped, or touching. Require all three forms
+    # of evidence: substantial fill, a clipped long edge, and one solid slab.
+    if cv2.countNonZero(mask) < 0.40 * h * w or max(
+        np.count_nonzero(line[0]), np.count_nonzero(line[-1])
+    ) < 0.55 * w:
+        return False
+    stats = cv2.connectedComponentsWithStats(mask, connectivity=8)[2][1:]
+    for x, y, cw, ch, area in stats:
+        major, pos, minor = (ch, x, cw) if orientation == "vertical" else (cw, y, ch)
+        if (pos == 0 or pos + minor == h) and major >= 0.75 * w and area >= 0.72 * cw * ch:
+            return True
+    return False
+
+
+def _dominant_clipped_ink(raw: np.ndarray, owned: np.ndarray, orientation: str, n_chars: int) -> bool:
+    """A single edge-connected object dominates what should be several separate glyphs."""
+    if n_chars < 3 or not raw.size:
+        return False
+    line = raw.T if orientation == "vertical" else raw
+    h, w = line.shape
+    if max(np.count_nonzero(line[0]), np.count_nonzero(line[-1])) < max(4, 0.05 * w):
+        return False
+    total = cv2.countNonZero(owned)
+    if total == 0:
+        return False
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(raw, connectivity=8)
+    for label, (x, y, cw, ch, area) in enumerate(stats[1:], 1):
+        major, pos, minor = (ch, x, cw) if orientation == "vertical" else (cw, y, ch)
+        if ((pos == 0 or pos + minor == h) and major >= 3 * w / n_chars
+                and area >= max(0.36 * cw * ch, 0.75 * total)):
+            roi = np.s_[y:y + ch, x:x + cw]
+            if np.count_nonzero((labels[roi] == label) & (owned[roi] != 0)) >= 0.75 * total:
+                return True
+    return False
+
+
+def _anchor_misses_narrow_box(
+    index: int, centers: tuple[float, ...], confidence: float, lo: float, hi: float,
+) -> bool:
+    """Reject a narrow paint box far from a confident CTC center on the same axis."""
+    if confidence < 0.90 or len(centers) < 2:
+        return False
+    center = centers[index]
+    neighbors = centers[max(0, index - 1):index] + centers[index + 1:index + 2]
+    pitch = min(abs(center - neighbor) for neighbor in neighbors)
+    miss = max(lo - center, center - hi, 0.0)
+    return pitch > 0 and hi - lo < 0.70 * pitch and miss > max(4.0, 0.20 * pitch)
+
+
+def _exclamation_ink(crop: np.ndarray, previous: float, center: float,
+                     erase_end: int, height: float) -> tuple[int, np.ndarray] | None:
+    """Find a unique detached stem and dot; never interpret a cut component as punctuation."""
+    if not (0 <= previous < center <= crop.shape[1] and height >= 6):
+        return None
+    left = max(0, math.floor(center - height))
+    right = min(crop.shape[1], math.ceil(center + height) + 1)
+    gray = cv2.cvtColor(crop[:, left:right], cv2.COLOR_RGB2GRAY)
+    _, labels, boxes, centers = cv2.connectedComponentsWithStats((gray < 160).astype(np.uint8))
+    # Ignore components touching the ROI edge: they may be part of an adjacent glyph.
+    inside = [(i, tuple(map(int, box))) for i, box in enumerate(boxes[1:], 1)
+              if box[0] > 0 and box[0] + box[2] < gray.shape[1]
+              and box[1] > 0 and box[1] + box[3] < gray.shape[0]]
+    pair = None
+    for stem, (x, y, w, h, area) in inside:
+        cx = left + centers[stem, 0]
+        if not (.28 * height <= h <= height and w <= .35 * h and area >= .4 * w * h
+                and previous < cx and abs(cx - center) <= .36 * height and left + x <= erase_end + 1):
+            continue
+        for dot, (_, dy, dw, dh, pixels) in inside:
+            if not (0 < dy - y - h <= .5 * h and 1 <= dh <= .42 * h
+                    and .45 * dh <= dw <= 2 * dh and pixels >= .45 * dw * dh
+                    and abs(centers[dot, 0] - centers[stem, 0]) <= max(1.5, .65 * w)):
+                continue
+            if pair is not None:
+                return None
+            pair = stem, dot
+    if pair is None:
+        return None
+    bits = ((labels == pair[0]) | (labels == pair[1])).astype(np.uint8)
+    return left, (cv2.dilate(bits, np.ones((3, 3), np.uint8)) > 0) & (gray < 237)
+
+
 def _redraw_changed_glyphs(
     image: Image.Image,
     arr: np.ndarray,
@@ -2498,6 +2587,8 @@ def _redraw_changed_glyphs(
     page_has_traditional: bool = False,
     full_cjk_vocab: bool = False,
     serif_fonts: dict[str, Path] | None = None,
+    seam_strip: bool = False,
+    halo_veto: Callable[[np.ndarray, np.ndarray, str], bool] | None = None,
 ) -> tuple[int, int, int]:
     """Erase and redraw ONLY changed Traditional->Simplified characters.
 
@@ -2545,6 +2636,9 @@ def _redraw_changed_glyphs(
         ink_mask, _ = _isolate_vertical_column_ink(raw_ink)
     else:
         ink_mask, _ = _isolate_horizontal_line_ink(raw_ink)
+    if (_looks_like_panel_fill(ink_mask, orientation, len(target_text))
+            or (seam_strip and _dominant_clipped_ink(raw_ink, ink_mask, orientation, len(target_text)))):
+        return len(direct_changed), 0, len(direct_changed)
     ys, xs = np.where(ink_mask > 0)
     if ys.size < 4:
         return len(direct_changed), 0, len(direct_changed)
@@ -2604,6 +2698,10 @@ def _redraw_changed_glyphs(
     if forced_halo_color is not None:
         outline_color = forced_halo_color
         outline_w = max(outline_w, forced_halo_w)
+    if (halo_veto and forced_halo_color is not None and orientation == "horizontal"
+            and len(source_text) >= 2 and direct_changed and min(forced_halo_color) >= 200
+            and max(ink_color) < 135 and halo_veto(crop, raw_ink, source_text)):
+        return len(direct_changed), 0, len(direct_changed)
     ch_len = by1 - by0 if orientation == "vertical" else bx1 - bx0
     base_origin = by0 if orientation == "vertical" else bx0
     char_page_pos = char_page_ys if orientation == "vertical" else char_page_xs
@@ -2672,7 +2770,7 @@ def _redraw_changed_glyphs(
                     ink_mask, orientation, est_centers, ref_thickness
                 )
 
-    tasks: list[tuple[int, int, str]] = []
+    tasks: list[tuple[int, int, str, int | None]] = []
     gated_low_conf = 0
     has_char_confs = char_confs is not None and len(char_confs) == len(target_text)
     min_char_conf = 0.65 if full_cjk_vocab else 0.46
@@ -2708,7 +2806,7 @@ def _redraw_changed_glyphs(
                 if _mask_similarity_to_char(sub_m, tmpl_font, source_text[idx]) < 0.28:
                     gated_low_conf += 1
                     continue
-            tasks.append((sa, sb, target_text[idx]))
+            tasks.append((sa, sb, target_text[idx], idx))
 
         # Strict full-glyph + shared-complement verification for cases where OCR emitted a
         # Simplified token directly (never allows partial-radical false matches like 嗎->妈 or 託->记).
@@ -2736,7 +2834,7 @@ def _redraw_changed_glyphs(
                 diff = best_sim - sim_simp
                 comp_err = _complement_trad_error(sub_m, tmpl_font, best_tr, tc)
                 if best_sim >= 0.78 and diff >= 0.052 and comp_err <= 0.105:
-                    tasks.append((sa, sb, tc))
+                    tasks.append((sa, sb, tc, idx))
 
     # Contextual OOV bigram recovery is ONLY needed for legacy 6,625-char PP-OCRv3;
     # PP-OCRv5 natively covers 99.92% of Traditional Chinese characters.
@@ -2779,7 +2877,7 @@ def _redraw_changed_glyphs(
             if best_cand and best_sim >= 0.58:
                 simp_ch = converter.convert(best_cand)
                 if len(simp_ch) == 1 and simp_ch != best_cand and _is_cjk(simp_ch):
-                    tasks.append((sa, sb, simp_ch))
+                    tasks.append((sa, sb, simp_ch, None))
 
     total_candidates = len(direct_changed) + max(0, len(tasks) - (len(direct_changed) - gated_low_conf))
     if not tasks:
@@ -2802,7 +2900,8 @@ def _redraw_changed_glyphs(
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_diam, dil_diam))
     draw_ops: list[tuple[tuple[int, int, int, int], str, float, float]] = []
 
-    for sa, sb, repl_ch in tasks:
+    shields: list[tuple[int, np.ndarray]] = []
+    for sa, sb, repl_ch, token_idx in tasks:
         if sb - sa < 4:
             skipped += 1
             continue
@@ -2864,6 +2963,45 @@ def _redraw_changed_glyphs(
             cx1_i = min(bx0 + sb, max(cx0_i + 4, int(round(cx_mid + 0.5 * char_ink_major))))
             cbox = (cx0_i, int(round(use_y0)) - 1, cx1_i, int(round(use_y1)) + 1)
 
+        # A small ink fragment inside a square single-character detection is
+        # not enough evidence to erase and redraw the whole character.
+        if len(source_text) == len(target_text) == 1 and direct_changed:
+            points = np.asarray(polygon)
+            box_w, box_h = np.ptp(points, axis=0)
+            if box_w > 0 and box_h > 0 and 0.75 <= box_w / box_h <= 1.33:
+                small, large = sorted((obs_w / box_w, obs_h / box_h))
+                if small < 0.40 and large < 0.65:
+                    skipped += 1
+                    continue
+
+        if (token_idx is not None and char_page_pos is not None and char_confs is not None
+                and len(char_page_pos) == len(char_confs) == len(target_text)):
+            axis = 1 if orientation == "vertical" else 0
+            if _anchor_misses_narrow_box(token_idx, char_page_pos, char_confs[token_idx],
+                                         cbox[axis], cbox[axis + 2]):
+                # Do not erase this glyph. Other tasks on the same line remain eligible.
+                skipped += 1
+                continue
+
+        if (orientation == 'horizontal' and forced_halo_color is None and min(background) >= 205
+                and token_idx is not None and token_idx + 1 < len(target_text)
+                and source_text[token_idx+1] == target_text[token_idx+1] in ('!', '！')
+                and char_page_xs is not None and len(char_page_xs)==len(target_text)):
+            shield = _exclamation_ink(crop, char_page_xs[token_idx] - bx0,
+                                     char_page_xs[token_idx + 1] - bx0, sb, minor_px)
+            if shield is not None:
+                offset, bits = shield
+                shields.append((offset, bits))
+                # Keep the replacement out of the verified punctuation column.
+                # Reserve space only if the preceding glyph remains legible.
+                cols = np.flatnonzero(bits.any(axis=0))
+                if cols.size:
+                    right = bx0 + offset + int(cols[0]) - 2
+                    width = right - cbox[0]
+                    if (right < cbox[2] and width >= max(4, 0.42 * char_ink_minor,
+                                                          0.72 * char_ink_major)):
+                        cbox = (cbox[0], cbox[1], right, cbox[3])
+                        char_ink_major = min(char_ink_major, float(width))
         target_raw_union = np.maximum(target_raw_union, sub_mask)
         full_sub = np.zeros(ctx.shape[:2], dtype=np.uint8)
         full_sub[by0 - ya : by1 - ya, bx0 - xa : bx1 - xa] = sub_mask
@@ -2914,6 +3052,11 @@ def _redraw_changed_glyphs(
             outline_width=outline_w,
             target_ink_major=char_ink_major,
         )
+    for offset, bits in shields:
+        region = (bx0 + offset, by0, bx0 + offset + bits.shape[1], by1)
+        restored_mark = np.array(image.crop(region))
+        restored_mark[bits] = crop[:, offset:offset + bits.shape[1]][bits]
+        image.paste(Image.fromarray(restored_mark), region[:2])
     arr[ya:yb, xa:xb] = np.asarray(image.crop((xa, ya, xb, yb)), dtype=np.uint8)
     return total_candidates, len(draw_ops), skipped
 
@@ -2936,6 +3079,8 @@ def _redraw_changed_glyphs_tilted(
     page_has_traditional: bool = False,
     full_cjk_vocab: bool = False,
     serif_fonts: dict[str, Path] | None = None,
+    seam_strip: bool = False,
+    halo_veto: Callable[[np.ndarray, np.ndarray, str], bool] | None = None,
 ) -> tuple[int, int, int]:
     """Deskew any slanted text box (2.2°..62°), redraw changed glyphs with exact CTC anchors, and warp back.
 
@@ -2975,6 +3120,8 @@ def _redraw_changed_glyphs_tilted(
         page_has_traditional=page_has_traditional,
         full_cjk_vocab=full_cjk_vocab,
         serif_fonts=serif_fonts,
+        seam_strip=seam_strip,
+        halo_veto=halo_veto,
     )
     if edited <= 0:
         return cand_cnt, 0, skipped
@@ -3014,40 +3161,31 @@ def _redraw_changed_glyphs_tilted(
     return cand_cnt, edited, skipped
 
 
-def _dedupe_detections(detections: list[Detection]) -> list[Detection]:
-    """Deduplicate overlapping detections produced across long-strip slice seams."""
-    if len(detections) <= 1:
-        return detections
-
-    def box_of(det: Detection) -> tuple[float, float, float, float]:
-        xs = [p[0] for p in det.polygon]
-        ys = [p[1] for p in det.polygon]
-        return min(xs), min(ys), max(xs), max(ys)
-
-    def rank_key(det: Detection) -> tuple[int, float]:
-        cjk = sum(_is_cjk(c) for c in det.text)
-        return (cjk, det.score)
-
-    ranked = sorted(detections, key=rank_key, reverse=True)
+def _dedupe_detections(detections: list[Detection], tile_ids: list[int]) -> list[Detection]:
+    """Merge overlapping observations in neighboring tiles, not rows within one tile."""
+    ranked = sorted(zip(tile_ids, detections, strict=True),
+                    key=lambda item: (sum(_is_cjk(c) for c in item[1].text), item[1].score),
+                    reverse=True)
     kept: list[Detection] = []
-    kept_boxes: list[tuple[float, float, float, float]] = []
-    for det in ranked:
-        ax0, ay0, ax1, ay1 = box_of(det)
-        area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
+    by_tile: dict[int, list] = {}
+    for tile, det in ranked:
+        hull = cv2.convexHull(np.asarray(det.polygon, dtype=np.float32))
+        area = cv2.contourArea(hull)
+        x, y, w, h = cv2.boundingRect(hull)
         duplicate = False
-        for bx0, by0, bx1, by1 in kept_boxes:
-            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-            inter = (ix1 - ix0) * (iy1 - iy0)
-            area_b = max(1.0, (bx1 - bx0) * (by1 - by0))
-            if inter / min(area_a, area_b) >= 0.62:
-                duplicate = True
+        for neighbor in (tile - 1, tile + 1):
+            for nx, ny, nw, nh, other, other_area in by_tile.get(neighbor, ()):
+                if x >= nx + nw or nx >= x + w or y >= ny + nh or ny >= y + h:
+                    continue
+                smaller = min(area, other_area)
+                if smaller > 0 and cv2.intersectConvexConvex(hull, other)[0] >= 0.62 * smaller:
+                    duplicate = True
+                    break
+            if duplicate:
                 break
         if not duplicate:
             kept.append(det)
-            kept_boxes.append((ax0, ay0, ax1, ay1))
+            by_tile.setdefault(tile, []).append((x, y, w, h, hull, area))
     return kept
 
 
@@ -3498,8 +3636,10 @@ class TranslationPipeline:
 
         def run_all() -> list[Detection]:
             collected: list[Detection] = []
-            for y_off, tile in slices:
+            tile_ids: list[int] = []
+            for tile_idx, (y_off, tile) in enumerate(slices):
                 dets = self._detect_tile_locked(ocr, tile, seam_split_y=seam_split_y if y_off == 0 else 0)
+                tile_ids.extend([tile_idx] * len(dets))
                 if y_off == 0:
                     collected.extend(dets)
                 else:
@@ -3530,12 +3670,30 @@ class TranslationPipeline:
                                 d.char_confs,
                             )
                         )
-            return _dedupe_detections(collected) if len(slices) > 1 else collected
+            return _dedupe_detections(collected, tile_ids) if len(slices) > 1 else collected
 
         if self._ocr_serial:
             with self._ocr_call_lock:
                 return run_all()
         return run_all()
+
+    def _halo_veto(self, crop: np.ndarray, mask: np.ndarray, text: str) -> bool:
+        """Keep the original if only the supposed outline reads as the full phrase."""
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        bright = (gray >= 208) & (np.ptp(crop.astype(np.int16), axis=2) <= 42)
+        inputs = [cv2.cvtColor(np.pad(np.where(bits, 0, 255).astype(np.uint8), 4, constant_values=255),
+                               cv2.COLOR_GRAY2BGR) for bits in (mask > 0, bright)]
+        rec = getattr(self._ocr, "text_recognizer", None)
+        if rec is None:
+            return False  # Custom detection backends may not expose a recognizer.
+        if self._ocr_serial:
+            with self._ocr_call_lock:
+                results = _recognize_with_ctc_positions(rec, inputs)
+        else:
+            results = _recognize_with_ctc_positions(rec, inputs)
+        return (len(results) == 2 and results[1][0] == text and float(results[1][1]) >= 0.80
+                and not any(_is_cjk(c) for c in results[0][0])
+                and SequenceMatcher(None, text, results[0][0], autojunk=False).ratio() <= 0.65)
 
     def _translate(self, text: str) -> str:
         text = _normalise_ocr_text(text, full_cjk_vocab=self._full_cjk_vocab)
@@ -3567,10 +3725,7 @@ class TranslationPipeline:
         arr = np.asarray(image, dtype=np.uint8).copy()
         ocr_start = time.perf_counter()
         if seam_split_y > 0:
-            try:
-                detections = self._detect(arr, seam_split_y=seam_split_y)
-            except TypeError:
-                detections = self._detect(arr)
+            detections = self._detect(arr, seam_split_y=seam_split_y)
         else:
             detections = self._detect(arr)
         stats.ocr_ms = (time.perf_counter() - ocr_start) * 1000
@@ -3622,6 +3777,11 @@ class TranslationPipeline:
                 continue
             stats.eligible_detections += 1
             same_len = len(source_text) == len(raw)
+            # Only a seam result is pasted back over independently translated pages.
+            # Measure the actual paint, not the entire OCR line (or codec noise).
+            if seam_split_y > 0:
+                seam_box = _poly_bounds(detection.polygon, width, height, pad=10)
+                seam_before = image.crop(seam_box)
             if abs(tilt_deg) >= TILT_DESKEW_THRESHOLD_DEG:
                 cand_cnt, edited, skipped = _redraw_changed_glyphs_tilted(
                     image,
@@ -3641,6 +3801,8 @@ class TranslationPipeline:
                     page_has_traditional=page_has_traditional,
                     full_cjk_vocab=self._full_cjk_vocab,
                     serif_fonts=self.serif_font_family,
+                    seam_strip=seam_split_y > 0,
+                    halo_veto=self._halo_veto,
                 )
             else:
                 cand_cnt, edited, skipped = _redraw_changed_glyphs(
@@ -3660,12 +3822,16 @@ class TranslationPipeline:
                     page_has_traditional=page_has_traditional,
                     full_cjk_vocab=self._full_cjk_vocab,
                     serif_fonts=self.serif_font_family,
+                    seam_strip=seam_split_y > 0,
+                    halo_veto=self._halo_veto,
                 )
             if edited > 0:
                 page_has_traditional = True
                 if seam_split_y > 0:
-                    rx0, ry0, rx1, ry1 = _poly_bounds(detection.polygon, width, height, pad=10)
-                    stats.seam_rects.append([rx0, ry0, rx1, ry1])
+                    delta = ImageChops.difference(seam_before, image.crop(seam_box)).getbbox()
+                    if delta:
+                        x, y = seam_box[:2]
+                        stats.seam_rects.append([x + delta[0], y + delta[1], x + delta[2], y + delta[3]])
             stats.candidate_chars += cand_cnt
             stats.edits += edited
             stats.skipped_chars += skipped
