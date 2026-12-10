@@ -67,3 +67,29 @@ export function icon(name, size = 20) {
   svg.innerHTML = ICONS[name] || '';
   return svg;
 }
+
+/** 品牌矢量标志（纯几何路径，不依赖系统字体，颜色跟随 currentColor）。 */
+export function brandLogo(size = 22) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 128 128');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('svg-ic', 'brand-svg');
+  const addPath = (d, width, opacity = '1') => {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', String(width));
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    if (opacity !== '1') p.setAttribute('stroke-opacity', opacity);
+    svg.appendChild(p);
+  };
+  addPath('M94 20h14v14', 6, '0.38');
+  addPath('M29 41h13v32.5c0 8.2-5.8 14-13.5 14-6.9 0-12.3-4.5-13.4-11.2', 13);
+  addPath('M62 87V41l20 25.5L102 41v46', 13);
+  return svg;
+}

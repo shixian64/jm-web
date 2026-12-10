@@ -22,7 +22,9 @@ services:
     volumes:
       - translation-cache:/app/cache
     environment:
+      HOME: /tmp
       XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       TRANSLATION_CACHE_DIR: /app/cache

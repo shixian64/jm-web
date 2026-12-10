@@ -117,7 +117,7 @@ jm-web/
 - 上游 Cookie 按精确 Origin 隔离，绝不能跨 Host 复制或发送到浏览器。
 - JM 登录响应 `data.s` 仅作为实际成功 Origin 的 `AVS` Cookie 写入；用户资料会脱敏，`s`/`jwttoken` 等认证字段不返回也不落盘。
 - 认证 GET 收到 401 时只在已有 AVS 的受信 Origin 间重试；全部失效后清除本地 JM 登录态，避免旧资料继续显示为已登录。
-- 公共 `/api/chapter` 的共享缓存回源使用 `rememberHost: false`：异常 HTML 换线成功也不能覆盖会话认证首选 Origin；登录及认证 GET 的成功线路提升保持不变，不复制 AVS、不扩大 POST 重放。
+- 默认仅在持有有效 `AVS` 的认证请求换线成功时才更新会话 `jar.apiHost`；全站共享缓存路由（`/api/home`、`/api/search`、`/api/week`、`/api/categories` 等）使用匿名 `jar` 回源，公共路由与 `/api/chapter` 换线成功均不会覆盖登录首选 Origin，也不向匿名会话自动写入 `apiHost`。
 - `/api/logout` 退出 JM 会话，不等于退出站点访问门禁。
 - 远程日志和全局 DoH 运维需通过进站门禁，再验证留言板使用的站长口令 `FEEDBACK_ADMIN_PASSWORD`；不接受访客口令，未配置站长口令时禁止远程运维。
 

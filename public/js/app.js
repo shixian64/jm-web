@@ -3,7 +3,7 @@ import { applyTheme, setting } from './store.js';
 import { api, prefetchBootHome, markBootSeen, primeBootMe, commentAvatarSrc } from './api.js';
 import { startAnalytics, trackPage } from './analytics-client.js';
 import { h, toast, errorBox, routeErrorMessage, disposeImageRetries, observeImageRetries } from './ui.js';
-import { icon } from './icons.js';
+import { icon, brandLogo } from './icons.js';
 import { homeView, searchView, categoryView, categoryListView, promoteListView, weekView, albumView } from './views.js';
 import { registerOfflineWorker } from './offline.js';
 import { NAV_STATE_KEY, hashRouteKey, rememberRouteEntry } from './navigation.js';
@@ -83,7 +83,7 @@ const searchInput = h('input', {
 
 const topbar = h('div', { id: 'topbar' },
   h('a', { class: 'logo', href: '#/', 'aria-label': 'JM Web 首页' },
-    h('span', { class: 'logo-mark' }, 'JM'),
+    h('span', { class: 'logo-mark', 'aria-hidden': 'true' }, brandLogo(22)),
     h('span', { class: 'logo-word' }, 'Web'),
   ),
   h('nav', { class: 'nav-links', 'aria-label': '主导航' },

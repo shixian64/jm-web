@@ -369,10 +369,19 @@ function isAbort(error) {
         console.log(`IPv6 unavailable (${error.code}), skipped`);
         return;
       }
-      const response = await httpsFetch(`https://ipv6.test:${ipv6Port}/plain`, {}, async (_hostname, options) => {
-        assert.strictEqual(options.all, true);
-        return [{ address: '::1', family: 6 }];
-      });
+      let response;
+      try {
+        response = await httpsFetch(`https://ipv6.test:${ipv6Port}/plain`, {}, async (_hostname, options) => {
+          assert.strictEqual(options.all, true);
+          return [{ address: '::1', family: 6 }];
+        });
+      } catch (error) {
+        if (error && error.code === 'EACCES' && error.syscall === 'connect') {
+          console.log(`IPv6 loopback blocked (${error.code}), skipped`);
+          return;
+        }
+        throw error;
+      }
       assert.strictEqual(await response.text(), 'plain');
     });
 

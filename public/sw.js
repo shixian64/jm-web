@@ -4,13 +4,18 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v36';
+const CACHE_VERSION = 'jmw-shell-v37';
 const SHELL = [
   '/',
   '/index.html',
+  '/favicon.svg',
+  '/favicon.ico',
+  '/apple-touch-icon.png',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/icon-maskable-192.png',
+  '/icons/icon-maskable-512.png',
   '/css/app.css',
   '/css/feedback.css',
   '/js/feedback.js',
@@ -168,6 +173,8 @@ async function isShellResponse(value, response) {
   if (url.pathname.endsWith('.js')) return /^(?:text|application)\/(?:javascript|ecmascript)$/.test(mime);
   if (url.pathname.endsWith('.css')) return mime === 'text/css';
   if (url.pathname.endsWith('.png')) return mime === 'image/png';
+  if (url.pathname.endsWith('.svg')) return mime === 'image/svg+xml';
+  if (url.pathname.endsWith('.ico')) return mime === 'image/x-icon' || mime === 'image/vnd.microsoft.icon';
   if (url.pathname.endsWith('.webmanifest')) return mime === 'application/manifest+json' || mime === 'application/json';
   return false;
 }

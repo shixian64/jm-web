@@ -528,6 +528,27 @@ class MockServerResponse extends EventEmitter {
     assert.strictEqual(response.headers.get('cache-control'), 'no-cache', '非版本化目录不得 immutable');
     await response.arrayBuffer();
 
+    // 根路径标准图标（favicon.svg / favicon.ico / apple-touch-icon）与分离的 PWA any/maskable 图标必须全部可达。
+    for (const [iconPath, expectedType] of [
+      ['/favicon.svg', 'image/svg+xml'],
+      ['/favicon.ico', 'image/x-icon'],
+      ['/apple-touch-icon.png', 'image/png'],
+      ['/apple-touch-icon-precomposed.png', 'image/png'],
+      ['/icons/icon-maskable-192.png', 'image/png'],
+      ['/icons/icon-maskable-512.png', 'image/png'],
+    ]) {
+      const iconResp = await originalFetch(`http://127.0.0.1:${port}${iconPath}`);
+      assert.strictEqual(iconResp.status, 200, `图标应返回 200: ${iconPath}`);
+      assert.strictEqual((iconResp.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase(), expectedType, iconPath);
+      assert.ok((await iconResp.arrayBuffer()).byteLength > 100, `图标内容不得为空: ${iconPath}`);
+    }
+    const manifestResp = await originalFetch(`http://127.0.0.1:${port}/manifest.webmanifest`);
+    assert.strictEqual(manifestResp.status, 200);
+    const manifestJson = await manifestResp.json();
+    assert.ok(manifestJson.icons.some((item) => item.purpose === 'any'), 'manifest 须提供独立 any 图标');
+    assert.ok(manifestJson.icons.some((item) => item.purpose === 'maskable'), 'manifest 须提供独立 maskable 图标');
+    assert.ok(manifestJson.icons.every((item) => item.purpose !== 'any maskable'), 'manifest 不得混用 any maskable');
+
     // 文本资源按 Accept-Encoding 压缩，Vary 声明协商维度；图片不压缩。
     for (const encoding of ['br', 'gzip']) {
       const raw = await new Promise((resolve, reject) => {
@@ -1015,6 +1036,59 @@ class MockServerResponse extends EventEmitter {
       assert.strictEqual((await response.json()).data.jmid, '7191');
       assert.strictEqual(await voteWithLogin(), 200, '章节换线后投票仍应命中携带 AVS 的原登录线路');
       assert.strictEqual(loginJar.apiHost, authHosts[1], '公共章节不得提升认证首选域名');
+
+      // 公共搜索与漫画详情换线同样不得覆盖已登录用户的认证首选域名，也不得自动写入匿名会话 apiHost。
+      global.fetch = async (url, opts = {}) => {
+        const target = new URL(String(url));
+        if (target.pathname === '/search' || target.pathname === '/album') {
+          if (target.origin === authHosts[1]) return new Response('fail', { status: 500 });
+          return encryptedResponse(opts.headers.token, target.pathname === '/album'
+            ? { id: '7191', name: '测试漫画', series: [] }
+            : { total: 1, content: [] });
+        }
+        if (target.pathname === '/comment_vote' && target.origin === authHosts[1]
+            && opts.headers.Cookie === 'AVS=avs-from-login') {
+          return encryptedResponse(opts.headers.token, { ok: true });
+        }
+        return new Response('', { status: 401 });
+      };
+      response = await originalFetch(`http://127.0.0.1:${port}/api/search?q=test_failover_guard&page=1`, {
+        headers: { Cookie: loginSidCookie },
+      });
+      assert.strictEqual(response.status, 200);
+      await response.arrayBuffer();
+      response = await originalFetch(`http://127.0.0.1:${port}/api/album?id=7191`, {
+        headers: { Cookie: loginSidCookie },
+      });
+      assert.strictEqual(response.status, 200);
+      await response.arrayBuffer();
+      assert.strictEqual(loginJar.apiHost, authHosts[1], '公共搜索/详情换线不得改写登录首选域名');
+      assert.strictEqual(await voteWithLogin(), 200, '搜索/详情换线后 POST 仍命中携带 AVS 的原登录线路');
+      const freshAnon = sessions.createJar();
+      response = await originalFetch(`http://127.0.0.1:${port}/api/album?id=7193`, {
+        headers: { Cookie: `jmw_sid=${freshAnon.sid}` },
+      });
+      assert.strictEqual(response.status, 200);
+      await response.arrayBuffer();
+      assert.strictEqual(freshAnon.apiHost, '', '匿名普通请求不得自动持久化首选域名而绕过健康冷却');
+
+      // 所有上游均返回 HTTP 500 时，对外应归类为 502 Bad Gateway 而非 500 本机内部异常。
+      global.fetch = async () => new Response('upstream boom', { status: 500 });
+      response = await originalFetch(`http://127.0.0.1:${port}/api/search?q=all_500_gateway_case&page=1`, {
+        headers: { Cookie: loginSidCookie },
+      });
+      assert.strictEqual(response.status, 502, '上游全部 500 应映射为 502 网关错误');
+      assert.deepStrictEqual(await response.json(), { error: '服务器内部错误' });
+      // 恢复 chapterAuthCalls 桩函数供后续用例继续使用
+      global.fetch = async (url, opts = {}) => {
+        const target = new URL(String(url));
+        chapterAuthCalls.push({ target, opts });
+        if (target.pathname === '/chapter_view_template') {
+          return new Response(target.origin === authHosts[1] ? '<html>busy</html>'
+            : `const result = { images: ['00001.webp'] }; const config = { jmid: '${target.searchParams.get('id')}', imghost: 'https://images.example', cache: '' }; var aid = 7191;`);
+        }
+        return new Response('', { status: 401 });
+      };
       const chapterOnlyCalls = chapterAuthCalls.filter((x) => x.target.pathname === '/chapter_view_template');
       assert.deepStrictEqual(chapterOnlyCalls.map((x) => x.target.origin), [authHosts[1], authHosts[0]]);
       assert.strictEqual(chapterOnlyCalls[0].opts.headers.Cookie, 'AVS=avs-from-login');
@@ -1374,6 +1448,7 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     await new Promise((resolve) => setImmediate(resolve));
     const negativeLog = features.getLogs(5).find((item) => item.meta && item.meta.negative_cache === true);
     assert.ok(negativeLog, '负缓存命中必须在图片日志中可区分');
+    assert.strictEqual(negativeLog.meta.upstream_host, new URL(absoluteHosts[0]).hostname, '负缓存命中日志必须保留触发拒绝的上游域名');
 
     // path 形式：资源被两条线路明确拒绝即停止，不遍历全部线路；
     // 瞬时故障换线也有上限，避免单张图长时间占用槽位。

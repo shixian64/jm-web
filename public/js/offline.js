@@ -684,7 +684,7 @@ export async function registerOfflineWorker() {
   if (typeof document !== 'undefined' && !document.querySelector('link[rel="apple-touch-icon"]')) {
     const icon = document.createElement('link');
     icon.rel = 'apple-touch-icon';
-    icon.href = '/icons/icon-192.png';
+    icon.href = '/apple-touch-icon.png';
     document.head.append(icon);
   }
   return navigator.serviceWorker.register('/sw.js', { scope: '/' });

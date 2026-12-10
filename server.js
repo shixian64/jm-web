@@ -36,7 +36,7 @@ const { URL } = require('url');
 
 const {
   ApiError, upstreamRequest, assertPublicUrl, readResponseBuffer, API_VERSION,
-  setOriginCookie,
+  setOriginCookie, originHasCookie,
 } = require('./lib/jm-api');
 const { parsePhotoHtml } = require('./lib/photo');
 const sessions = require('./lib/sessions');
@@ -1122,11 +1122,12 @@ function getImageFailure(key, now = Date.now()) {
   return hit;
 }
 
-function rememberImageFailure(key, status, message, type, now = Date.now()) {
+function rememberImageFailure(key, status, message, type, now = Date.now(), upstreamHost = '') {
   if (!key || !CACHEABLE_IMAGE_FAILURES.has(type)) return false;
   imageFailureCache.delete(key);
   imageFailureCache.set(key, {
-    status, message, type, expiresAt: now + IMAGE_FAILURE_CACHE_TTL_MS,
+    status, message, type, upstreamHost: String(upstreamHost || ''),
+    expiresAt: now + IMAGE_FAILURE_CACHE_TTL_MS,
   });
   while (imageFailureCache.size > IMAGE_FAILURE_CACHE_LIMIT) {
     imageFailureCache.delete(imageFailureCache.keys().next().value);
@@ -1828,7 +1829,7 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
           }
           markImageHostHealthy(host);
           const message = `图片获取失败（HTTP ${response.status}）`;
-          rememberImageFailure(failureKey, 502, message, trace?.error_type);
+          rememberImageFailure(failureKey, 502, message, trace?.error_type, Date.now(), trace?.upstream_host);
           return sendJson(res, 502, { error: message });
         }
         if (trace) trace.error_type = '';
@@ -1862,7 +1863,7 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         }
         markImageHostHealthy(host);
         const message = publicErrorMessage(error, '图片获取失败');
-        rememberImageFailure(failureKey, lastStatus, message, trace?.error_type);
+        rememberImageFailure(failureKey, lastStatus, message, trace?.error_type, Date.now(), trace?.upstream_host);
         return sendJson(res, lastStatus, { error: message });
       } finally {
         noteImageHostResult(host, Date.now() - attemptStarted, hostHealthy);
@@ -2010,7 +2011,7 @@ async function proxyImagePath(res, p, clientSignal) {
     // 只有每次实际尝试都被明确拒绝（或达到一致拒绝阈值）才短期负缓存；
     // 混有瞬时故障时留给前端重试与线路熔断。
     if (attempts > 0 && definitiveFailures >= Math.min(IMAGE_DEFINITIVE_FAILURE_LIMIT, attempts)) {
-      rememberImageFailure(failureKey, lastStatus, publicLastError, trace?.error_type);
+      rememberImageFailure(failureKey, lastStatus, publicLastError, trace?.error_type, Date.now(), trace?.upstream_host);
     }
     sendJson(res, lastStatus, { error: publicLastError });
   } finally {
@@ -2093,40 +2094,66 @@ async function api(req, res, u, requestSignal) {
       upstream_host: '', retry_count: 0, attempts: 0, upstream_ms: 0, error_type: '',
     };
   }
-  // 透传到上游的快捷封装（会话内 API 域名覆盖优先）。成功响应会记住
-  // 实际成功的精确 origin；登录可能走备用域名，后续请求必须继续使用同一
-  // origin，避免 Cookie 按域隔离后再次落到没有 AVS 的线路。公共章节
-  // 的选线与认证能力无关，必须用 rememberHost: false 禁止提升。
-  const call = (opts = {}) => {
-    const { onSuccess, rememberHost = true, ...rest } = opts;
-    return upstreamRequest({
-      hosts: settings.apiHostsForSource(dataSource, jar.apiHost),
-      cookieHosts: settings.allDataSourceHosts(),
-      jar,
-      dnsLookup: features.dohLookup,
-      fetchImpl: features.outboundFetch,
-      signal: requestSignal,
-      ...rest,
-      trace: req.jmwApiTrace,
-      onSuccess: async (meta) => {
-        let changed = false;
-        const origin = settings.normalizeHost(meta && meta.origin);
-        req.jmwApiTrace = req.jmwApiTrace || {};
-        Object.assign(req.jmwApiTrace, {
-          upstream_host: hostnameOnly(origin),
-          retry_count: Math.max(0, Number(meta && meta.index) || 0),
-          upstream_ms: Math.max(0, Number(meta && meta.durationMs) || Number(req.jmwApiTrace.upstream_ms) || 0),
-          error_type: '',
-        });
-        if (rememberHost && origin && settings.isTrustedApiHost(origin) && jar.apiHost !== origin) {
-          jar.apiHost = origin;
-          changed = true;
-        }
-        if (typeof onSuccess === 'function') await onSuccess(meta);
-        if (changed) sessions.scheduleSave(jar);
-      },
+  // 透传到上游的快捷封装（会话内 API 域名覆盖优先）。
+  // 默认不自动改写 jar.apiHost：只有显式认证请求在持有有效 AVS 的精确
+  // origin 上成功换线时才提升首选线路，避免公共/匿名请求污染认证选线、
+  // 架空跨请求健康冷却或把大量匿名会话变成持久化非空文件。
+  const updateRequestTrace = (meta) => {
+    if (res.writableEnded || res.destroyed || !req.jmwApiTrace) return;
+    const origin = settings.normalizeHost(meta && meta.origin);
+    Object.assign(req.jmwApiTrace, {
+      upstream_host: hostnameOnly(origin),
+      retry_count: Math.max(0, Number(meta && meta.index) || 0),
+      upstream_ms: Math.max(0, Number(meta && meta.durationMs) || Number(req.jmwApiTrace.upstream_ms) || 0),
+      error_type: '',
     });
   };
+
+  const call = async (opts = {}) => {
+    const { onSuccess, rememberHost = false, ...rest } = opts;
+    const retained = !stateless && sessions.retainJar(jar);
+    try {
+      return await upstreamRequest({
+        hosts: settings.apiHostsForSource(dataSource, jar.apiHost),
+        cookieHosts: settings.allDataSourceHosts(),
+        jar,
+        dnsLookup: features.dohLookup,
+        fetchImpl: features.outboundFetch,
+        signal: requestSignal,
+        ...rest,
+        trace: (!res.writableEnded && !res.destroyed) ? req.jmwApiTrace : null,
+        onSuccess: async (meta) => {
+          let changed = false;
+          const origin = settings.normalizeHost(meta && meta.origin);
+          updateRequestTrace(meta);
+          if (rememberHost && origin && settings.isTrustedApiHost(origin)
+              && originHasCookie(jar, origin, 'AVS') && jar.apiHost !== origin) {
+            jar.apiHost = origin;
+            changed = true;
+          }
+          if (typeof onSuccess === 'function') await onSuccess(meta);
+          if (changed) sessions.scheduleSave(jar);
+        },
+      });
+    } finally {
+      if (retained) sessions.releaseJar(jar);
+    }
+  };
+
+  // 全站访客共享缓存的公共目录/搜索路由：使用无状态匿名 jar 回源，不携带
+  // 当前访客 Cookie，也不在 stale-while-revalidate 后台刷新中持有会话对象。
+  const callSharedPublic = (pathName, query = {}) => upstreamRequest({
+    path: pathName,
+    query,
+    hosts: settings.apiHostsForSource(dataSource, ''),
+    cookieHosts: settings.allDataSourceHosts(),
+    jar: anonymousJar(),
+    dnsLookup: features.dohLookup,
+    fetchImpl: features.outboundFetch,
+    signal: null,
+    trace: (!res.writableEnded && !res.destroyed) ? req.jmwApiTrace : null,
+    onSuccess: async (meta) => { updateRequestTrace(meta); },
+  });
 
   // 401 说明当前 JM 会话已失效，而不是站点访问口令错误。认证 GET 可以
   // 先在其它已有 AVS 的受信 origin 重试；全部失败后清除本地用户状态，
@@ -2135,6 +2162,7 @@ async function api(req, res, u, requestSignal) {
     const expectedUser = jar.user;
     try {
       return await call({
+        rememberHost: opts.rememberHost === undefined ? true : opts.rememberHost,
         retryUnauthorized: opts.retryUnauthorized === undefined ? !!expectedUser : opts.retryUnauthorized,
         ...opts,
       });
@@ -2338,7 +2366,7 @@ async function api(req, res, u, requestSignal) {
     case '/home':
       return sendJson(res, 200, await cachedPublicApi(
         publicApiKey('/home', dataSource), 30_000,
-        () => call({ path: '/promote', signal: null }),
+        () => callSharedPublic('/promote'),
         { staleMs: FEED_CACHE_STALE_MS },
       ));
 
@@ -2347,7 +2375,7 @@ async function api(req, res, u, requestSignal) {
         const query = { id: q.get('id') || '', page: q.get('page') || '1' };
         return sendJson(res, 200, await cachedPublicApi(
           publicApiKey('/promote_list', dataSource, query), 30_000,
-          () => call({ path: '/promote_list', query, signal: null }),
+          () => callSharedPublic('/promote_list', query),
           { staleMs: FEED_CACHE_STALE_MS },
         ));
       }
@@ -2396,7 +2424,7 @@ async function api(req, res, u, requestSignal) {
         };
         return sendJson(res, 200, await cachedPublicApi(
           publicApiKey('/search', dataSource, query), 30_000,
-          () => call({ path: '/search', query, signal: null }),
+          () => callSharedPublic('/search', query),
           { staleMs: SEARCH_CACHE_STALE_MS },
         ));
       }
@@ -2404,7 +2432,7 @@ async function api(req, res, u, requestSignal) {
     case '/categories':
       return sendJson(res, 200, await cachedPublicApi(
         publicApiKey('/categories', dataSource), 300_000,
-        () => call({ path: '/categories', signal: null }),
+        () => callSharedPublic('/categories'),
         { staleMs: FEED_CACHE_STALE_MS },
       ));
 
@@ -2417,7 +2445,7 @@ async function api(req, res, u, requestSignal) {
         };
         return sendJson(res, 200, await cachedPublicApi(
           publicApiKey('/categories_filter', dataSource, query), 30_000,
-          () => call({ path: '/categories/filter', query, signal: null }),
+          () => callSharedPublic('/categories/filter', query),
           { staleMs: FEED_CACHE_STALE_MS },
         ));
       }
@@ -2425,7 +2453,7 @@ async function api(req, res, u, requestSignal) {
     case '/week':
       return sendJson(res, 200, await cachedPublicApi(
         publicApiKey('/week', dataSource), 60_000,
-        () => call({ path: '/week', signal: null }),
+        () => callSharedPublic('/week'),
         { staleMs: FEED_CACHE_STALE_MS },
       ));
 
@@ -2438,7 +2466,7 @@ async function api(req, res, u, requestSignal) {
         };
         return sendJson(res, 200, await cachedPublicApi(
           publicApiKey('/week_filter', dataSource, query), 60_000,
-          () => call({ path: '/week/filter', query, signal: null }),
+          () => callSharedPublic('/week/filter', query),
           { staleMs: FEED_CACHE_STALE_MS },
         ));
       }
@@ -2723,6 +2751,7 @@ async function api(req, res, u, requestSignal) {
       const knownFailure = getImageFailure(imageFailureKey(abs, upath));
       if (knownFailure) {
         if (trace) {
+          trace.upstream_host = knownFailure.upstreamHost || (abs ? hostnameOnly(abs) : '');
           trace.error_type = knownFailure.type;
           trace.negative_cache = true;
         }
@@ -2919,6 +2948,7 @@ async function serveStatic(req, res, u) {
     return res.end('Bad Request');
   }
   if (p === '/') p = '/index.html';
+  else if (p === '/apple-touch-icon-precomposed.png') p = '/apple-touch-icon.png';
   const file = path.normalize(path.join(PUBLIC_DIR, p));
   // 防目录穿越：必须在 public 内（附加分隔符，避免 public* 兄弟目录被前缀匹配放行）
   if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) {
@@ -3216,13 +3246,26 @@ const server = http.createServer(async (req, res) => {
       if (clientAbort.signal.aborted || res.destroyed || isClientDisconnectError(e)) return;
       const status = e instanceof ApiError ? imageErrorStatus(e) : 500;
       const exposed = e instanceof ApiError && e.expose === true;
-      if (!exposed) console.error(`[api] 内部错误 ${req.method} ${u.pathname}:`, e);
+      if (!exposed) {
+        if (e instanceof ApiError && (status === 502 || status === 504)) {
+          console.error(`[api] 上游网关错误 ${req.method} ${u.pathname}: ${e.message}`);
+        } else {
+          console.error(`[api] 内部错误 ${req.method} ${u.pathname}:`, e);
+        }
+      }
       // 只有显式标为可公开的 ApiError 才能回显；5xx 默认只保留在服务端诊断日志。
       const publicMessage = exposed ? (e.publicMessage || e.message || '请求处理失败') : '服务器内部错误';
       if (!res.headersSent) {
         const closeConn = status === 413 || status === 408 || e?.closeConnection === true;
         if (closeConn) {
-          res.once('finish', () => { try { req.destroy(); } catch (_) {} });
+          // RFC 9112 §9.6：客户端仍在发送超限请求体时，若在 finish 瞬间直接 destroy
+          // 尚有未读字节的 socket，内核会发出 TCP RST 冲掉在途的 413 响应导致客户端
+          // 收到 ECONNRESET。先排空在途窗口并通过 Connection: close 半关闭写端，短延迟后再硬销毁。
+          try { req.resume?.(); } catch (_) {}
+          res.once('finish', () => {
+            const timer = setTimeout(() => { try { req.destroy(); } catch (_) {} }, 200);
+            timer.unref?.();
+          });
         }
         sendJson(res, status, { error: publicMessage }, closeConn ? { Connection: 'close' } : {});
       } else {

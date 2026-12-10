@@ -45,6 +45,8 @@ except Exception:  # pragma: no cover
 
 try:
     import onnxruntime as _ort
+    if hasattr(_ort, "disable_telemetry_events"):
+        _ort.disable_telemetry_events()
 except Exception:  # pragma: no cover
     _ort = None  # type: ignore[assignment]
 
