@@ -339,7 +339,7 @@ export function userView(root, ctx) {
       }
     } catch (e) {
       if (destroyed || isInactive(ctx) || controller.signal.aborted || isAbort(e) || seq !== loadSeq) return;
-      content.replaceChildren(errorBox(e.message, load), guestFeedbackLink());
+      content.replaceChildren(errorBox(e.message, load), guestLinks(e));
     } finally {
       if (loadController === controller) loadController = null;
     }
@@ -375,8 +375,9 @@ function profileSkeleton() {
     h('div', { class: 'menu-list' }, menuRows));
 }
 
-function guestFeedbackLink() {
+function guestLinks(error) {
   return h('div', { class: 'menu-list guest-feedback-entry' },
+    error?.status === 401 || error?.status === 403 ? null : menuItem('inbox', '下载与离线缓存', '#/downloads'),
     menuItem('message-square', '反馈留言板 · 无需登录', '#/feedback'));
 }
 
@@ -421,7 +422,7 @@ function renderLogin(page, ctx, reload) {
       h('h1', null, '你的阅读空间'),
       h('p', null, '登录后可同步收藏与阅读记录'),
     ),
-    form, guestFeedbackLink(),
+    form, guestLinks(),
   );
 }
 
@@ -1744,7 +1745,7 @@ export async function settingsView(root, ctx) {
     if (isInactive(ctx)) return;
   } catch (e) {
     if (isInactive(ctx) || isAbort(e)) return;
-    page.append(errorBox(e.message));
+    page.append(errorBox(e.message), guestLinks(e));
     return;
   }
 

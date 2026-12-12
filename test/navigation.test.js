@@ -18,7 +18,7 @@ const path = require('path');
     },
   };
 
-  const { NAV_STATE_KEY, hashRouteKey, replaceCurrentRouteHash, replaceRouteHash,
+  const { NAV_STATE_KEY, hashRouteKey, replaceCurrentRouteHash, replaceRouteHash, takeReaderStart,
     rememberRouteEntry, clearRouteTrail, favoritesReturnTarget, returnToFavorites } = await import(moduleUrl);
   assert.strictEqual(hashRouteKey('/search?q=test'), '#/search?q=test');
   assert.strictEqual(hashRouteKey(), '#/week?id=old');
@@ -51,9 +51,19 @@ const path = require('path');
   assert.deepStrictEqual(favoritesReturnTarget(), { id: 1, key: '#/favorites?o=mp&folder=1', delta: -1 });
   visit(3, '#/read/71?aid=7');
   assert.equal(favoritesReturnTarget().delta, -2);
-  replaceRouteHash('#/read/72?aid=7&page=0');
+  replaceRouteHash('#/read/72?aid=7', { readerStart: 0 });
   assert.equal(history.state[NAV_STATE_KEY].id, 3, '切章不新增 entry ID');
+  assert.strictEqual(takeReaderStart(), 0, '切到下一章时覆盖旧进度，从第一页开始');
+  assert.strictEqual(takeReaderStart(), null, '刷新时不应重复执行切章指令');
+  assert.strictEqual(location.hash, '#/read/72?aid=7', '站内切章不留下持久的 page 参数');
   assert.equal(renders, 1, 'replaceState 本身不发事件，辅助函数必须主动刷新一次');
+  replaceRouteHash('#/read/71?aid=7', { readerStart: 'last' });
+  location.hash = '#/read/99?aid=9&page=1';
+  assert.strictEqual(takeReaderStart(), null, '其他路由不能借用尚未消费的指令');
+  location.hash = '#/read/71?aid=7';
+  assert.strictEqual(takeReaderStart(), 'last', '切到上一章可从末页开始');
+  assert.strictEqual(takeReaderStart(), null);
+  assert.equal(renders, 2);
   assert.equal(favoritesReturnTarget().delta, -2, '连续切章不得增加返回步数');
   assert.equal(returnToFavorites(), true);
   assert.deepStrictEqual(traversals, [-2]);

@@ -59,19 +59,32 @@ export function hashRouteKey(hash = location.hash) {
  * 适用于同一 View 内只同步筛选 query 的场景；直接 replaceState(null, ...)
  * 会让返回/前进无法识别该 entry。
  */
-export function replaceCurrentRouteHash(hash) {
+export function replaceCurrentRouteHash(hash, { readerStart } = {}) {
   const key = hashRouteKey(hash);
   const base = history.state && typeof history.state === 'object' ? history.state : {};
   const previous = base[NAV_STATE_KEY];
   const id = previous && Number.isSafeInteger(previous.id)
     ? previous.id : Math.floor(Date.now() + Math.random() * 1000);
-  history.replaceState({ ...base, [NAV_STATE_KEY]: { id, key } }, '', key);
+  const marker = { id, key };
+  if (readerStart === 'last' || (Number.isSafeInteger(readerStart) && readerStart >= 0)) {
+    marker.readerStart = readerStart;
+  }
+  history.replaceState({ ...base, [NAV_STATE_KEY]: marker }, '', key);
   // 筛选 query 原地变化时也更新来源 URL，但不新增历史项。
   if (routeTrail.some((entry) => entry.id === id)) rememberRouteEntry({ id, key });
 }
 
 /** 替换并立即渲染路由；用于章节切换和阅读器的兜底退出。 */
-export function replaceRouteHash(hash) {
-  replaceCurrentRouteHash(hash);
+export function replaceRouteHash(hash, options) {
+  replaceCurrentRouteHash(hash, options);
   window.dispatchEvent(new Event('hashchange'));
+}
+
+// 站内切章的起点仅对当前 entry 首次打开有效；刷新时恢复后来保存的阅读进度。
+// 不移除 URL 中用户主动分享的 page 参数，也不增加后退层级。
+export function takeReaderStart() {
+  const marker = history.state?.[NAV_STATE_KEY];
+  if (marker?.readerStart == null || marker.key !== hashRouteKey()) return null;
+  replaceCurrentRouteHash(marker.key);
+  return marker.readerStart;
 }
