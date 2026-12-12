@@ -76,10 +76,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=translation-ci
 
       - name: Test translation service in image
+        # 导入 service 时会创建缓存子目录；CI 没有挂载生产的 /app/cache 卷。
         run: |
           docker run --rm \
             --read-only \
             --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            -e TRANSLATION_CACHE_DIR=/tmp/translation-cache \
             -e PYTHONUSERBASE=/tmp/pyuser \
             -e XDG_CONFIG_HOME=/tmp \
             --mount type=bind,source="$PWD/translation-service-poc/tests",target=/app/tests,readonly \

@@ -31,6 +31,11 @@ assert.equal((ghcr.match(/build: !reset null/g) || []).length, 2, '预构建部�
 assert.match(workflow, /component: translation/);
 assert.match(workflow, /suffix: "-translation"/);
 assert.match(workflow, /Build translation test image/);
+const imageTest = workflow.split('name: Test translation service in image')[1]?.split('\n\n')[0] || '';
+assert.match(imageTest, /--read-only\b/, '翻译测试不得放开容器根文件系统写权限');
+assert.match(imageTest, /--tmpfs \/tmp:rw\b/, '翻译测试需要可写的临时目录');
+assert.match(imageTest, /-e TRANSLATION_CACHE_DIR=\/tmp\/translation-cache\b/,
+  '导入 service 时会创建缓存目录，CI 必须将其放在临时文件系统中');
 assert.match(workflow, /linux\/amd64,linux\/arm64/);
 for (const name of ['Dockerfile', '.dockerignore', 'requirements.txt', 'constraints.txt', 'pipeline.py', 'service.py']) {
   assert.ok(fs.statSync(path.join(root, 'translation-service-poc', name)).isFile(), `缺少翻译运行文件 ${name}`);
