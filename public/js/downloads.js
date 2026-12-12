@@ -14,6 +14,7 @@ import {
   listOfflineImages,
   deleteOfflineImage,
   putDownloadTask,
+  putOwnedDownloadTask,
   getDownloadTask,
   listDownloadTasks,
   deleteDownloadTask,
@@ -780,16 +781,39 @@ export class DownloadManager extends EventTarget {
     });
   }
 
+  #adoptRemoteTask(task, current) {
+    if (this.tasks.get(task.id) !== task) return;
+    if (current) {
+      this.tasks.set(task.id, current);
+      this.#emit(current, 'remote-update', false);
+    } else {
+      this.tasks.delete(task.id);
+      this.#emit(task, 'remove', false);
+    }
+  }
+
   async #persistProgress(task, type = 'progress') {
     // remove/clear 的跨标签消息可能已把任务从本页集合删除；运行协程即使稍后才
     // 收到 AbortError 也不得再把该记录写回 IndexedDB。
     if (this.tasks.get(task.id) !== task) return false;
+    const queuedAt = task.updatedAt;
     task.updatedAt = Date.now();
     if (task.status === 'downloading' && task.progress?.startedAt) {
       const seconds = Math.max(0.25, (Date.now() - Number(task.progress.startedAt)) / 1000);
       task.progress.bytesPerSecond = Math.round(Number(task.progress.networkBytes || 0) / seconds);
     }
-    await putDownloadTask(task);
+    if (supportsOfflineWebLocks()) {
+      await putDownloadTask(task);
+    } else {
+      const { saved, current } = await putOwnedDownloadTask(task, this.instanceId, {
+        claim: type === 'start', queuedAt,
+      });
+      if (!saved) {
+        this.#adoptRemoteTask(task, current);
+        this.controllers.get(task.id)?.abort();
+        throw abortError('下载已由其他页面接管或删除');
+      }
+    }
     this.#emit(task, type);
     return true;
   }
@@ -838,11 +862,13 @@ export class DownloadManager extends EventTarget {
         if (controller.signal.aborted || task.status !== 'queued') return;
         if (claimed) await execute();
         else {
-          task.status = 'queued';
+          // 本页没有执行权。等待提示仅供本地显示，不把旧 queued 镜像写回；
+          // 等待期间可能漏过了 TASK_UPDATE，退出本轮调度前以持久化状态为准。
           task.message = '等待另一标签页完成同一本漫画';
-          await this.#persistProgress(task);
-          // 保持排队并低频重试，而不是把新请求静默变成需手动恢复的 paused。
+          this.#emit(task, 'progress', false);
           await sleep(400, controller.signal);
+          const current = await getDownloadTask(task.id);
+          if (!controller.signal.aborted) this.#adoptRemoteTask(task, current);
         }
       }
     } catch (error) {
@@ -857,7 +883,10 @@ export class DownloadManager extends EventTarget {
         task.error = error.message || '无法协调下载任务';
         task.message = task.error;
         delete task.ownerId;
-        if (this.tasks.get(task.id) === task) await this.#persistProgress(task, 'error');
+        if (this.tasks.get(task.id) === task) {
+          if (supportsOfflineWebLocks()) await this.#persistProgress(task, 'error');
+          else this.#emit(task, 'error', false);
+        }
       }
     }
   }

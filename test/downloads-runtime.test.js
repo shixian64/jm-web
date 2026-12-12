@@ -11,6 +11,7 @@ const images = new Map();
 const clone = (value) => value == null ? value : structuredClone(value);
 let lockHook = null;
 let imageHook = null;
+let hasLocks = true;
 let requests = 0;
 const deferred = () => {
   let resolve;
@@ -32,7 +33,7 @@ globalThis.__downloadTest = {
   apiRequest: async (route, options) => (await fetch('/api' + route, options)).json(),
   imgSrc: () => '/cover', selectedDataSource: () => 'builtin',
   needsScramble: () => false, decodeFromBlob: async (blob) => ({ blob }),
-  supportsOfflineWebLocks: () => true,
+  supportsOfflineWebLocks: () => hasLocks,
   withOfflineLibraryLock: async (_mode, fn) => fn({}),
   withOfflineTaskAidLock: async (_aid, fn) => fn({}),
   withOfflineTaskAidLockOnly: async (_aid, fn) => fn({}),
@@ -80,6 +81,9 @@ function queuedTask(id = 'restored') {
 }
 
 (async () => {
+  const storage = fs.readFileSync(path.join(__dirname, '../public/js/offline.js'), 'utf8');
+  const { putOwnedDownloadTask } = await import('data:text/javascript;base64,' + Buffer.from(storage).toString('base64'));
+  globalThis.__downloadTest.putOwnedDownloadTask = putOwnedDownloadTask;
   const file = path.join(__dirname, '../public/js/downloads.js');
   const source = fs.readFileSync(file, 'utf8').replace(
     /import\s*\{([^}]+)\}\s*from\s*'[^']+';/g,
@@ -154,5 +158,87 @@ function queuedTask(id = 'restored') {
     assert.match(tasks.get(task.id).error, /存储空间不足/);
     imageHook = null;
   }
-  console.log('download restoration/stale-lock/worker settlement all pass');
+  if (!only || only === 'fallback') {
+    tasks.clear(); albums.clear(); chapters.clear(); images.clear();
+    hasLocks = false;
+    const originalChannel = globalThis.BroadcastChannel;
+    globalThis.window = {};
+    try {
+      const before = requests;
+      for (const outcome of ['downloading', 'completed', 'removed']) {
+        const task = queuedTask('waiting-' + outcome);
+        const remote = { ...task, ownerId: 'other', status: outcome, progress: { completed: 2 } };
+        tasks.clear();
+        tasks.set(task.id, task);
+        globalThis.BroadcastChannel = class {
+          addEventListener(_name, onMessage) { this.deliver = onMessage; }
+          postMessage(message) {
+            if (message.type !== 'CLAIM_AID') return;
+            // 模拟另一页先拿到任务，进度通知在本页仍处于 runs 中时到达。
+            if (outcome === 'removed') tasks.delete(task.id);
+            else tasks.set(task.id, clone(remote));
+            this.deliver({ data: { type: 'CLAIM_BUSY', source: 'other', opId: message.opId, aid: task.aid } });
+            this.deliver({ data: { type: 'TASK_UPDATE', source: 'other', task: remote } });
+          }
+        };
+        const waiting = new DownloadManager();
+        await waiting.ready;
+        try {
+          await until(() => waiting.runs.has(task.id), '等待方应尝试认领任务');
+          await waiting.runs.get(task.id);
+        } finally { waiting.clearing = true; }
+        assert.deepStrictEqual(tasks.get(task.id), outcome === 'removed' ? undefined : remote,
+          '未认领的一方不应覆盖进度、终态或复活已删除的任务');
+        assert.strictEqual((await waiting.get(task.id))?.status, outcome === 'removed' ? undefined : outcome);
+      }
+      assert.strictEqual(requests, before);
+    } finally {
+      delete globalThis.window;
+      globalThis.BroadcastChannel = originalChannel;
+    }
+
+    // 用最小 IDB 事务边界运行真实的比较并写入逻辑，模拟另一页在读取与认领之间先提交。
+    let writes = 0;
+    globalThis.indexedDB = { open() {
+      const request = { result: { transaction(name, mode) {
+        assert.strictEqual(name, 'tasks');
+        assert.strictEqual(mode, 'readwrite');
+        const tx = { objectStore: () => ({
+          get(id) {
+            const get = {};
+            queueMicrotask(() => { get.result = clone(tasks.get(id)); get.onsuccess(); tx.oncomplete(); });
+            return get;
+          },
+          put(value) { writes++; tasks.set(value.id, clone(value)); },
+        }) };
+        return tx;
+      } } };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    } };
+    const persisted = queuedTask('race');
+    tasks.set(persisted.id, persisted);
+    const first = { ...persisted, status: 'fetching', ownerId: 'tab-a' };
+    const second = { ...first, ownerId: 'tab-b' };
+    tasks.set(persisted.id, { ...persisted, updatedAt: 25 });
+    assert.ok(!(await putOwnedDownloadTask(first, 'tab-a', { claim: true, queuedAt: 24 })).saved,
+      '旧版本的排队镜像不能接管新排队记录');
+    tasks.set(persisted.id, persisted); // 旧记录可能没有 updatedAt
+    assert.ok((await putOwnedDownloadTask(first, 'tab-a', { claim: true })).saved);
+    assert.ok(!(await putOwnedDownloadTask(second, 'tab-b', { claim: true })).saved);
+    assert.ok(!(await putOwnedDownloadTask(second, 'tab-b')).saved);
+    assert.strictEqual(tasks.get(first.id).ownerId, 'tab-a');
+    assert.ok((await putOwnedDownloadTask({ ...first, status: 'completed' }, 'tab-a')).saved);
+    assert.ok(!(await putOwnedDownloadTask(first, 'tab-a')).saved);
+    tasks.delete(first.id);
+    assert.ok(!(await putOwnedDownloadTask(first, 'tab-a')).saved);
+    assert.strictEqual(writes, 2, '只有首次认领和持有者完成可以写入');
+    tasks.set('offline-run', queuedTask('offline-run'));
+    const fallback = new DownloadManager();
+    await fallback.ready;
+    await until(() => tasks.get('offline-run')?.status === 'completed', '无锁浏览器应能完成普通任务');
+    await until(() => fallback.runs.size === 0, '无锁任务应释放执行权');
+    delete globalThis.indexedDB;
+  }
+  console.log('download restoration/stale-lock/worker settlement/fallback all pass');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

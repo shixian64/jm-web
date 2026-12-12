@@ -346,6 +346,30 @@ export function putDownloadTask(task) {
   return putOne(STORE_TASKS, persisted);
 }
 
+// 无 Web Locks 时，消息只作协调提示；最终执行权由 IDB 在同一读写事务中判定。
+// 兼容旧队列中没有 updatedAt 的记录。完成/暂停会清空 ownerId，故校验原记录。
+export async function putOwnedDownloadTask(task, ownerId, { claim = false, queuedAt } = {}) {
+  const persisted = JSON.parse(JSON.stringify(task));
+  const db = await openOfflineDB();
+  const tx = db.transaction(STORE_TASKS, 'readwrite');
+  const done = transactionDone(tx);
+  const store = tx.objectStore(STORE_TASKS);
+  const read = store.get(persisted.id);
+  let saved = false;
+  read.onsuccess = () => {
+    const current = read.result;
+    if (!current || !ownerId || current.aid !== persisted.aid) return;
+    if (claim) {
+      if (current.status !== 'queued' || current.updatedAt !== queuedAt
+          || persisted.status !== 'fetching' || persisted.ownerId !== ownerId) return;
+    } else if (current.ownerId !== ownerId || !['fetching', 'downloading'].includes(current.status)) return;
+    store.put(persisted);
+    saved = true;
+  };
+  await done;
+  return { saved, current: read.result };
+}
+
 export function getDownloadTask(id) {
   return getOne(STORE_TASKS, normalizeId(id, 'task id'));
 }
