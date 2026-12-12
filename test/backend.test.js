@@ -932,6 +932,55 @@ class MockServerResponse extends EventEmitter {
     assert.strictEqual(reloadedJar.favoriteFolders.find((x) => x.id === folder.id).name, '本周待读');
     assert.strictEqual(reloadedJar.favoriteFolderMap['123'], folder.id);
 
+    // 短时读盘错误不是空会话：索引修剪不能删文件，API 也不能覆盖浏览器原 SID。
+    {
+      const ioSid = crypto.randomBytes(16).toString('hex');
+      const file = path.join(dataDir, 'sessions', ioSid + '.json');
+      const fixture = JSON.stringify({ favoriteFolders: [{ id: '42', name: '待读' }], hiddenHistory: ['22'] });
+      fs.writeFileSync(file, fixture, { mode: 0o600 });
+      const oldDate = new Date(Date.now() - 8 * 86400000);
+      fs.utimesSync(file, oldDate, oldDate);
+      const read = fs.readFileSync;
+      try {
+        fs.readFileSync = function readWithTemporaryFailure(target, ...args) {
+          if (target === file) throw Object.assign(new Error('synthetic read failure'), { code: 'EIO' });
+          return read.call(this, target, ...args);
+        };
+        sessions.pruneSessionFiles({ rescan: true });
+        assert.strictEqual(fs.existsSync(file), true, '读取失败不得按 7 天空会话删除');
+        response = await originalFetch('http://127.0.0.1:' + port + '/api/me', {
+          headers: { Cookie: 'jmw_sid=' + ioSid },
+        });
+        assert.strictEqual(response.status, 503);
+        assert.strictEqual(response.headers.get('set-cookie'), null);
+        assert.doesNotMatch(await response.text(), /synthetic read failure/);
+      } finally { fs.readFileSync = read; }
+      assert.strictEqual(read(file, 'utf8'), fixture);
+      response = await originalFetch('http://127.0.0.1:' + port + '/api/me', {
+        headers: { Cookie: 'jmw_sid=' + ioSid },
+      });
+      assert.strictEqual(response.status, 200);
+      assert.ok(response.headers.get('set-cookie').includes('jmw_sid=' + ioSid + ';'));
+      assert.strictEqual((await response.json()).user, null);
+      assert.strictEqual(sessions.loadJar(ioSid).favoriteFolders[0].name, '待读');
+      assert.deepStrictEqual(sessions.loadJar(ioSid).hiddenHistory, ['22']);
+    }
+
+    // 只隔离确认为损坏的 JSON，保留原始内容，不将隔离文件当成活动会话重扫。
+    {
+      const brokenSid = crypto.randomBytes(16).toString('hex');
+      const directory = path.join(dataDir, 'sessions');
+      const brokenFile = path.join(directory, brokenSid + '.json');
+      fs.writeFileSync(brokenFile, '{incomplete', { mode: 0o600 });
+      assert.strictEqual(sessions.loadJar(brokenSid), null);
+      assert.strictEqual(fs.existsSync(brokenFile), false);
+      sessions.pruneSessionFiles({ rescan: true });
+      const names = fs.readdirSync(directory).filter((name) => name.startsWith('.' + brokenSid + '.corrupt-'));
+      assert.strictEqual(names.length, 1);
+      assert.strictEqual(fs.readFileSync(path.join(directory, names[0]), 'utf8'), '{incomplete');
+      assert.strictEqual(sessions.loadJar(brokenSid), null);
+    }
+
     // 登录回归：JM 把认证态放在 data.s，且登录可能由备用 API origin 成功。
     // 服务端必须把 s 写入该 origin 的 AVS、固定后续线路，并从响应/会话资料中
     // 删除 s 与 jwttoken，随后收藏夹请求才能真正携带认证 Cookie。

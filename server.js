@@ -3244,6 +3244,11 @@ const server = http.createServer(async (req, res) => {
       await api(req, res, u, clientAbort.signal);
     } catch (e) {
       if (clientAbort.signal.aborted || res.destroyed || isClientDisconnectError(e)) return;
+      if (e instanceof sessions.SessionUnavailableError && !res.headersSent) {
+        // 暂时不可读时不能改发新 SID，也不能把该请求降级为匿名访问。
+        req.resume();
+        return sendJson(res, 503, { error: '会话暂时不可用，请稍后重试' }, { 'Retry-After': '1' });
+      }
       const status = e instanceof ApiError ? imageErrorStatus(e) : 500;
       const exposed = e instanceof ApiError && e.expose === true;
       if (!exposed) {
