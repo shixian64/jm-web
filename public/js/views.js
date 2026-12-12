@@ -9,7 +9,8 @@ import {
 import { setting, getLocalHistory, getSearchHistory, addSearchHistory, clearSearchHistory } from './store.js';
 import { icon } from './icons.js';
 import { trackComic } from './analytics-client.js';
-import { replaceCurrentRouteHash, favoritesReturnTarget, returnToFavorites } from './navigation.js';
+import { replaceCurrentRouteHash, replaceRouteHash, favoritesReturnTarget, returnToFavorites } from './navigation.js';
+import { getOfflineChapter } from './offline.js';
 import {
   buildSearchQuery, deserializeExcludedTags, filterComics, isComicBlocked,
   normalizeTags, parseSearchSyntax, searchContentWithoutExcludedTags, serializeExcludedTags,
@@ -71,23 +72,23 @@ export function homeView(root, ctx) {
   const content = h('div', { class: 'home-content' });
   page.append(content);
 
-  const buildContinueStrip = () => {
+  const buildContinueStrip = (records = getLocalHistory().slice(0, 6), offlineOnly = false) => {
     const strip = h('div', { class: 'hscroll continue-strip' });
-    for (const it of getLocalHistory().slice(0, 6)) {
+    for (const it of records) {
       const photoId = it.photoId || it.aid;
       if (!/^\d+$/.test(String(photoId || '')) || !/^\d+$/.test(String(it.aid || ''))) continue;
       const pageNo = Math.max(0, Number(it.page) || 0);
       const total = Math.max(0, Number(it.total) || 0);
       const progress = total ? Math.min(100, Math.round(((pageNo + 1) / total) * 100)) : 0;
-      const continueHref = it.offline
+      const continueHref = offlineOnly || it.offline
         ? `#/offline/${it.aid}/${photoId}`
         : `#/read/${photoId}?aid=${it.aid}`;
       const continueCover = h('img', {
         loading: 'lazy', decoding: 'async', fetchpriority: 'low', alt: it.name || '漫画封面',
       });
-      const continueCoverHost = h('div', { class: 'cover' }, continueCover,
+      const continueCoverHost = h('div', { class: 'cover' }, offlineOnly ? icon('book-open', 22) : continueCover,
         h('span', { class: 'cover-action', 'aria-hidden': 'true' }, icon('play', 14)));
-      installImageRetry(continueCover, imgSrc(it), { lazy: true });
+      if (!offlineOnly) installImageRetry(continueCover, imgSrc(it), { lazy: true });
       strip.append(h('a', {
         class: 'comic-card continue-card',
         href: continueHref,
@@ -106,7 +107,7 @@ export function homeView(root, ctx) {
 
   const showLoading = () => {
     content.replaceChildren();
-    if (getLocalHistory().length) {
+    if (globalThis.navigator?.onLine !== false && getLocalHistory().length) {
       content.append(sectionHeading('继续阅读', null, '最近打开'), buildContinueStrip());
     }
     content.append(h('div', { class: 'grid home-loading-grid', 'aria-label': '正在加载首页内容' }, comicSkeletons()));
@@ -199,6 +200,22 @@ export function homeView(root, ctx) {
       if (destroyed || isInactive(ctx) || controller.signal.aborted || isAbort(e) || seq !== loadSeq) return;
       clearEffects();
       content.replaceChildren(errorBox(e.message, loadHome));
+      // 不把门禁拒绝当作断网；离线入口不依赖账户、配置或封面请求。
+      if (e.status === 401 || e.status === 403 || document.documentElement.dataset.appLocked === '1') return;
+      const local = h('div', null, h('a', { class: 'btn primary block', href: '#/downloads' },
+        icon('download', 16), '打开离线资料库'));
+      content.prepend(local);
+      // 历史可能指向已删除的下载；只查近期章节元数据，不拉取图片正文。
+      const recent = getLocalHistory().slice(0, 6);
+      const available = await Promise.all(recent.map(async (it) => {
+        if (!/^\d+$/.test(it?.aid) || !/^\d+$/.test(it.photoId || it.aid)) return null;
+        const chapter = await getOfflineChapter(it.aid, it.photoId || it.aid).catch(() => null);
+        return chapter?.complete === true ? it : null;
+      }));
+      if (destroyed || isInactive(ctx) || controller.signal.aborted || seq !== loadSeq
+          || document.documentElement.dataset.appLocked === '1' || document.getElementById('app')?.inert) return;
+      const ready = available.filter(Boolean);
+      if (ready.length) local.append(sectionHeading('继续阅读', null, '可离线'), buildContinueStrip(ready, true));
     }
   }
 
@@ -427,55 +444,45 @@ export function searchView(root, params, ctx) {
     location.hash = searchHref(visible, order, excluded);
   };
 
+  // 筛选项只重绘自己的区域：输入框保留未提交的文字、选区及输入法状态。
+  const searchBar = buildSearchBar(q, (v) => navigateSearch(v, excludedTags, q ? o : 'mr'));
+  const filters = h('div');
+  page.append(searchBar, filters);
+  root.append(page);
   if (!q) {
     const renderLanding = () => {
-      const searchBar = buildSearchBar('', (v) => navigateSearch(v, excludedTags, 'mr'));
-      page.replaceChildren(searchBar);
       if (autoFocusPending) {
         autoFocusPending = false;
         requestAnimationFrame(() => {
           if (searchBar.isConnected && !ctx?.signal?.aborted) searchBar.searchInput?.focus({ preventScroll: true });
         });
       }
-      page.append(buildSearchExclusionEditor(excludedTags, (tags) => {
+      filters.replaceChildren(buildSearchExclusionEditor(excludedTags, (tags) => {
+        if (isInactive(ctx)) return;
         excludedTags = tags;
         renderLanding();
       }));
       const hist = getSearchHistory();
       if (!hist.length) return;
       const clear = () => { clearSearchHistory(); renderLanding(); };
-      page.append(h('div', { class: 'section-title' },
+      filters.append(h('div', { class: 'section-title' },
         '搜索历史',
         h('button', { class: 'more', type: 'button', style: 'border:0;background:none;padding:0;cursor:pointer', onclick: clear }, '清空')));
       const tags = h('div', { class: 'history-tags' });
       hist.forEach((t) => tags.append(h('a', { class: 'chip', href: searchHref(t, 'mr', excludedTags) }, t)));
-      page.append(tags);
+      filters.append(tags);
     };
-    root.append(page);
     renderLanding();
     return;
   }
 
   addSearchHistory(q);
-  page.append(buildSearchBar(q, (v) => navigateSearch(v)));
-  page.append(buildSearchExclusionEditor(excludedTags, (tags) => {
-    location.hash = searchHref(q, o, tags);
-  }));
-  const chips = h('div', { class: 'chips' },
-    ORDERS.map(([val, label]) =>
-      h('a', { class: 'chip' + (val === o ? ' active' : ''), href: searchHref(q, val, excludedTags) }, label)));
-  page.append(chips);
-  page.append(h('div', { class: 'result-count' },
-    `“${q}” 的搜索结果`,
-    excludedTags.length ? ` · 已排除 ${excludedTags.length} 个标签` : ''));
-  root.append(page);
-
-  const allExcludedTags = normalizeTags([...(setting.blockedTagList || []), ...excludedTags]);
-
-  const list = infiniteList(async (p, signal) => {
+  let list;
+  const fetchPage = async (p, signal) => {
+    const allExcludedTags = normalizeTags([...(setting.blockedTagList || []), ...excludedTags]);
     const res = await api.search(buildSearchQuery(q, allExcludedTags), o, p, signal);
     const data = res.data || {};
-    if (data.redirect_aid && p === 1) {
+    if (data.redirect_aid && /^\d+$/.test(String(data.redirect_aid)) && p === 1) {
       // 数字 ID 也要尊重排除标签；详情请求失败时保持原有直达行为。
       let blocked = false;
       if (allExcludedTags.length) {
@@ -486,8 +493,9 @@ export function searchView(root, params, ctx) {
           if (isAbort(e)) throw e;
         }
       }
+      if (signal.aborted || isInactive(ctx)) return { items: [], hasMore: false };
       if (blocked) toast('该漫画命中排除标签，已隐藏');
-      else location.hash = `#/album/${data.redirect_aid}`;
+      else replaceRouteHash(`#/album/${data.redirect_aid}`);
       return { items: [], hasMore: false };
     }
     const source = data.content || [];
@@ -495,9 +503,25 @@ export function searchView(root, params, ctx) {
       items: filterComics(source, allExcludedTags).map(comicCard),
       hasMore: source.length >= 20,
     };
-  });
-  page.append(list.root);
-  return list.destroy;
+  };
+  const renderResults = () => {
+    list?.destroy();
+    const editor = buildSearchExclusionEditor(excludedTags, (tags) => {
+      if (isInactive(ctx)) return;
+      excludedTags = tags;
+      replaceCurrentRouteHash(searchHref(q, o, tags));
+      renderResults();
+    });
+    const chips = h('div', { class: 'chips' },
+      ORDERS.map(([val, label]) =>
+        h('a', { class: 'chip' + (val === o ? ' active' : ''), href: searchHref(q, val, excludedTags) }, label)));
+    const count = h('div', { class: 'result-count' }, `“${q}” 的搜索结果`,
+      excludedTags.length ? ` · 已排除 ${excludedTags.length} 个标签` : '');
+    list = infiniteList(fetchPage);
+    filters.replaceChildren(editor, chips, count, list.root);
+  };
+  renderResults();
+  return () => list.destroy();
 }
 
 function buildSearchBar(value, onSubmit) {

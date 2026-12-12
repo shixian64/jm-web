@@ -99,6 +99,7 @@ export function mountDownloadCenter(root, options = {}) {
   let batchBusy = false;
   const coverUrls = new Set();
   const taskNodes = new Map();
+  let libraryState = new Map();
   const selectedTaskIds = new Set();
   const taskArea = element('section', { class: 'download-section' });
   const libraryArea = element('section', { class: 'download-section' });
@@ -519,6 +520,10 @@ export function mountDownloadCenter(root, options = {}) {
     if (destroyed) return;
 
     const nextCoverUrls = new Set();
+    const nextLibraryState = new Map();
+    const focused = document.activeElement;
+    const focusTop = libraryArea.contains(focused) ? focused.getBoundingClientRect().top : null;
+    let nextFocus = null;
     let adoptedCoverUrls = false;
     try {
       const albumGrid = element('div', { class: 'offline-album-grid' });
@@ -529,7 +534,13 @@ export function mountDownloadCenter(root, options = {}) {
         nextCoverUrls.add(cover);
       }
       const chapterList = element('div', { class: 'offline-chapter-list' });
+      // 后台完成其他任务也会刷新资料库。只延续仍存在且已完成的选章，不跨作品复用。
+      const previous = libraryState.get(album.aid);
       const selectedChapters = new Set();
+      const checkboxes = new Map();
+      nextLibraryState.set(album.aid, {
+        chapterList, selectedChapters, checkboxes, scrollTop: previous?.chapterList.scrollTop || 0,
+      });
       const selectedZip = actionButton('所选 ZIP', () => exportAlbumZip(album.aid, { chapterIds: [...selectedChapters] }));
       const selectedPdf = actionButton('所选合并 PDF', async () => {
         const chapterIds = [...selectedChapters];
@@ -546,9 +557,16 @@ export function mountDownloadCenter(root, options = {}) {
         const rowActions = element('div', { class: 'download-actions compact' });
         if (chapter.complete) {
           const checkbox = element('input', { type: 'checkbox', 'aria-label': `选择导出 ${chapter.name || chapter.photoId}` });
+          const id = String(chapter.photoId);
+          checkboxes.set(id, checkbox);
+          if (previous?.selectedChapters.has(id)) {
+            checkbox.checked = true;
+            selectedChapters.add(id);
+          }
+          if (focusTop !== null && previous?.checkboxes.get(id) === focused) nextFocus = checkbox;
           checkbox.addEventListener('change', () => {
-            if (checkbox.checked) selectedChapters.add(String(chapter.photoId));
-            else selectedChapters.delete(String(chapter.photoId));
+            if (checkbox.checked) selectedChapters.add(id);
+            else selectedChapters.delete(id);
             refreshSelected();
           });
           rowActions.append(
@@ -564,6 +582,7 @@ export function mountDownloadCenter(root, options = {}) {
           rowActions,
         ));
       }
+      refreshSelected();
       const albumActions = element('div', { class: 'download-actions' },
         actionButton('导出整本 ZIP', () => exportAlbumZip(album.aid)),
         actionButton('导出整本 PDF', async () => (await confirmLargePdf(chapters)) ? exportAlbumPdf(album.aid) : null),
@@ -598,6 +617,14 @@ export function mountDownloadCenter(root, options = {}) {
       const libraryNodes = [element('h2', { text: `离线资料库 (${albums.length})` }), albumGrid];
       if (!albums.length) libraryNodes.push(emptyState('离线资料库为空', '下载完成的漫画会显示在这里。'));
       libraryArea.replaceChildren(...libraryNodes);
+      libraryState = nextLibraryState;
+      for (const { chapterList, scrollTop } of libraryState.values()) {
+        if (scrollTop) chapterList.scrollTop = scrollTop;
+      }
+      if (nextFocus) {
+        nextFocus.focus({ preventScroll: true });
+        window.scrollBy({ top: nextFocus.getBoundingClientRect().top - focusTop, behavior: 'instant' });
+      }
       for (const url of coverUrls) URL.revokeObjectURL(url);
       coverUrls.clear();
       for (const url of nextCoverUrls) coverUrls.add(url);
@@ -620,6 +647,7 @@ export function mountDownloadCenter(root, options = {}) {
       if (!destroyed) {
         for (const url of coverUrls) URL.revokeObjectURL(url);
         coverUrls.clear();
+        libraryState.clear();
         libraryArea.replaceChildren(emptyState('下载中心加载失败', error.message || '请稍后重试。'));
       }
     }).finally(() => { libraryRenderPromise = null; });
@@ -656,6 +684,7 @@ export function mountDownloadCenter(root, options = {}) {
     pendingTasks = null;
     libraryRenderPending = false;
     storageRefreshPending = false;
+    libraryState.clear();
     for (const url of coverUrls) URL.revokeObjectURL(url);
     coverUrls.clear();
     container.remove();

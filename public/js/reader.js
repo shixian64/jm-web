@@ -7,7 +7,7 @@ import { needsScramble, decodeFromBlob } from './descramble.js';
 import { h } from './ui.js';
 import { icon } from './icons.js';
 import { createReaderSettings } from './reader-settings.js';
-import { favoritesReturnTarget, returnToFavorites, replaceRouteHash } from './navigation.js';
+import { favoritesReturnTarget, returnToFavorites, replaceRouteHash, takeReaderStart } from './navigation.js';
 import {
   getOfflineAlbum, getOfflineChapter, getOfflineImage, deleteOfflineImage,
   listOfflineChapters, listOfflineImages,
@@ -412,7 +412,7 @@ export function nearestReaderSlot(slots, center) {
 
 export function mountReader(root, photoId, query, options = {}) {
   const aid = query.get('aid') || '';
-  const requestedPage = query.get('page');
+  const requestedPage = query.get('page') ?? takeReaderStart();
   const offline = options.offline === true;
   const body = document.body;
   body.classList.add('reading', 'no-tab');
@@ -985,11 +985,10 @@ export function mountReader(root, photoId, query, options = {}) {
     settingsUI.refresh();
   }
 
-  function chapterHref(chapter, start = null) {
+  function chapterHref(chapter) {
     if (!chapter) return '';
     const params = new URLSearchParams();
     if (state.aid && !offline) params.set('aid', state.aid);
-    if (start === 'last' || (start != null && Number(start) >= 0)) params.set('page', String(start));
     const suffix = params.toString();
     const base = offline
       ? `#/offline/${encodeURIComponent(state.aid)}/${encodeURIComponent(chapter.id)}`
@@ -1005,7 +1004,7 @@ export function mountReader(root, photoId, query, options = {}) {
     }
     flushHistory();
     // 替换当前阅读路由，退出时不会逐章退回。
-    replaceRouteHash(chapterHref(chapter, start ?? (delta < 0 ? 'last' : 0)));
+    replaceRouteHash(chapterHref(chapter), { readerStart: start ?? (delta < 0 ? 'last' : 0) });
   }
 
   function toggleSettings(on) {
@@ -1444,7 +1443,7 @@ export function mountReader(root, photoId, query, options = {}) {
             toggleDrawer(false);
             if (i !== state.curChapterIdx) {
               flushHistory();
-              replaceRouteHash(chapterHref(c, 0));
+              replaceRouteHash(chapterHref(c), { readerStart: 0 });
             }
           },
         }, chapterLabel(c, i))
@@ -2976,7 +2975,10 @@ export function mountReader(root, photoId, query, options = {}) {
 
   const keyHandler = (e) => {
     if (typeof document !== 'undefined' && document.documentElement?.dataset?.appLocked === '1') return;
-    if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
+    // 空格用于激活焦点按钮；不能既触发翻页又吃掉控件的原生点击。
+    if (e.key === ' ' && (e.shiftKey || e.target?.closest?.('button, a[href], summary, [role="button"]'))) return;
     if (tutorialEl) {
       if (e.key === 'Escape') {
         e.preventDefault();
