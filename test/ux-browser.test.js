@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { createStaticAssets } = require('../lib/static-assets');
 
 const mime = {
   '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
@@ -13,7 +14,13 @@ const mime = {
   '.webmanifest': 'application/manifest+json',
 };
 
-function fixtureServer(state) {
+async function fixtureServer(state) {
+  // 按真实服务生成入口、import map 和脚本白名单，让 SW 校验整套静态文件。
+  const publicDir = path.join(__dirname, '..', 'public');
+  const fileIndex = path.join(publicDir, 'index.html');
+  const index = await createStaticAssets({ publicDir }).loadIndex(fileIndex, await fs.promises.stat(fileIndex));
+  const csp = "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; "
+    + "script-src 'self' " + index.inlineScriptHashes.join(' ');
   return http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const route = url.pathname === '/' ? '/index.html' : url.pathname;
@@ -33,16 +40,16 @@ function fixtureServer(state) {
     }
 
     const type = mime[path.extname(route)];
-    const file = path.join(__dirname, '..', 'public', route);
+    const file = path.join(publicDir, route);
     if (!type || !/^\/(?:(?:js|css|icons)\/)?[\w.-]+$/.test(route) || !fs.existsSync(file)) {
       res.writeHead(404);
       return res.end();
     }
     res.writeHead(200, {
       'Content-Type': type, 'Cache-Control': 'no-cache',
-      'Content-Security-Policy': "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'",
+      'Content-Security-Policy': csp,
     });
-    res.end(fs.readFileSync(file));
+    res.end(route === '/index.html' ? index.body : fs.readFileSync(file));
   });
 }
 
@@ -68,7 +75,7 @@ async function seedLibrary() {
 
 async function run(chromium) {
   const state = { blocked: false, idSearches: 0 };
-  const server = fixtureServer(state);
+  const server = await fixtureServer(state);
   const errors = [];
   let browser;
   try {
