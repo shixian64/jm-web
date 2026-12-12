@@ -249,6 +249,20 @@ try {
     assert.strictEqual(noRetry.get('100', '204').attempts, 1);
     assert.strictEqual(noRetry.state.queue.length, 0, '关闭重试后首次失败即终止任务');
     noRetry.flushSync();
+    const restored = new ChapterAiScheduler({ dataDir: noRetryDir, apiKey: 'test', maxRetries });
+    for (const scheduler of [noRetry, restored]) {
+      // 榜单发现、详情批量入队、阅读提权不应重置失败记录的尝试次数。
+      for (const priority of [1, 20, 120]) scheduler.enqueue('100', '204', priority);
+      assert.strictEqual(scheduler.state.queue.length, 0, '自动入队不得复活已耗尽重试的任务');
+      assert.strictEqual(scheduler.get('100', '204').attempts, 1);
+      assert.strictEqual(scheduler.get('100', '204').status, 'failed');
+    }
+    const manual = restored.enqueue('100', '204', 1, null, { manual: true });
+    assert.strictEqual(manual.status, 'queued');
+    restored.enqueue('100', '204', 1, null, { manual: true });
+    assert.strictEqual(restored.state.queue.length, 1, '显式重试仍须去重');
+    assert.strictEqual(restored.state.queue[0].attempts, 0);
+    restored.flushSync();
   }
 
   /* ---------------- 第 2 批新增：资源控制行为验证 ---------------- */
@@ -415,8 +429,9 @@ try {
       chapterTitle: 'AI 标题', detailedDescription: '描述', briefSummary: '总结',
     }) } }] }), { status: 200 });
 
+    const pageDir = path.join(budgetDir, 'page-budget');
     const paged = new ChapterAiScheduler({
-      dataDir: budgetDir, apiKey: 'test', model: 'test', maxTaskPages: 2,
+      dataDir: pageDir, apiKey: 'test', model: 'test', maxTaskPages: 2,
       fetchChapter: async () => chapterWith(3), fetchImage: async () => image, modelFetch: budgetModel,
     });
     await assert.rejects(() => paged.analyze('900', '901'), (error) => error instanceof ChapterAiBudgetError && /页数.*超过/.test(error.message));
@@ -425,6 +440,17 @@ try {
     assert.strictEqual(paged.state.queue.length, 0, '预算失败必须永久终止，不进入重试');
     assert.strictEqual(paged.get('900', '901').status, 'failed');
     assert.match(paged.get('900', '901').error, /页数/);
+    paged.enqueue('900', '901', 500);
+    assert.strictEqual(paged.state.queue.length, 0, '超预算终止不能被阅读提权重新排队');
+    paged.flushSync();
+    const sameBudget = new ChapterAiScheduler({ dataDir: pageDir, apiKey: 'test', model: 'test', maxTaskPages: 2 });
+    sameBudget.enqueue('900', '901');
+    assert.strictEqual(sameBudget.state.queue.length, 0, '重启后仍应记住相同预算的终止结果');
+    const higherBudget = new ChapterAiScheduler({ dataDir: pageDir, apiKey: 'test', model: 'test', maxTaskPages: 3 });
+    higherBudget.enqueue('900', '901');
+    assert.strictEqual(higherBudget.state.queue.length, 1, '预算变更允许重新分析');
+    assert.strictEqual(higherBudget.get('900', '901').status, 'queued');
+    higherBudget.flushSync();
 
     const pixeled = new ChapterAiScheduler({
       dataDir: budgetDir, apiKey: 'test', model: 'test', maxTaskImagePixels: 1,
