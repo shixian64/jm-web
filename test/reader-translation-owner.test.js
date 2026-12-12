@@ -15,7 +15,8 @@ const code = region('  function applyTranslatedBlob(', '  function makeScratchCa
        try { return finish(task,result); } finally { observedFinish(); }
      };
      ({enqueuePageTranslation,evictDecoded})`;
-const evict = region('  function evictDecoded(', '  function evictLatePrefetchResult(');
+const evict = region('  function slotForPage(', '  function setSlotTranslating(')
+  + region('  function evictDecoded(', '  function evictLatePrefetchResult(');
 async function check({queued=false, reload=false, unchanged=false, far=false, duplicate=false, valid=false}) {
   const base=new Blob(['original']), ready=new Set(), live=new Map(), marks=[], seams=[], applied=[];
   const controller=new AbortController(), slot={dataset:{},replaceChildren(){}};
@@ -30,7 +31,7 @@ async function check({queued=false, reload=false, unchanged=false, far=false, du
     signal:controller.signal, imageGeneration:1,imageSourceVersion:1,offline:false,
     setting:{readTranslationEnabled:true,prefetchCount:1},MAX_TRANSLATION_CONCURRENCY:2,activeTranslations:0,
     URL:{createObjectURL:()=> 'blob:translated', revokeObjectURL(){}},readerDecodedRecord:a=>a,mountSlot:i=>applied.push(i),
-    retiredObjectUrls:new Set(),completedSeams:new Set(),pages:{querySelector:()=>slot},matchesRecordUrl:()=>false,
+    retiredObjectUrls:new Set(),completedSeams:new Set(),scrollSlots:[slot],matchesRecordUrl:()=>false,
     blobSha256Hex:async()=>'a'.repeat(64),assertImageActive(){},TRANSLATION_CACHE_TAG:'test',selectedDataSource:()=>'test',
     setTimeout:fn=>{queueMicrotask(fn);return 1;},clearTimeout(){},
     async fetch(url) {

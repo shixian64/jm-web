@@ -390,6 +390,26 @@ export function readerDecodedRecord({ url, generation, sourceVersion, dims }) {
   };
 }
 
+// 滚动模式的槽位按页码纵向排列。位置实时读取，不缓存会因图片解码/旋转变化的高度。
+function lowerBoundSlot(slots, before) {
+  let lo = 0, hi = slots.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (before(slots[mid])) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export function nearestReaderSlot(slots, center) {
+  const middle = (slot) => slot.offsetTop + slot.offsetHeight / 2;
+  const i = lowerBoundSlot(slots, (slot) => middle(slot) < center);
+  if (!i) return slots[0];
+  if (i === slots.length) return slots[i - 1];
+  // 与逐页扫描一致：两页中心等距时选前一页。
+  return center - middle(slots[i - 1]) <= middle(slots[i]) - center ? slots[i - 1] : slots[i];
+}
+
 export function mountReader(root, photoId, query, options = {}) {
   const aid = query.get('aid') || '';
   const requestedPage = query.get('page');
@@ -452,6 +472,7 @@ export function mountReader(root, photoId, query, options = {}) {
   let sourceRefreshPending = false;
   let activeImageShunt = ['1', '2', '3', '4'].includes(String(setting.shunt)) ? String(setting.shunt) : '1';
   let scrollObserver = null;
+  let scrollSlots = [];
   let scrollRaf = 0;
   let historyTimer = null;
   let historyPending = false;
@@ -954,8 +975,10 @@ export function mountReader(root, photoId, query, options = {}) {
     if (isPagedMode()) {
       showPage(idx);
     } else {
+      const changed = state.cur !== idx;
       state.cur = idx;
-      pages.querySelector(`.slot[data-idx="${idx}"]`)?.scrollIntoView({ block: 'start' });
+      scrollSlots[idx]?.scrollIntoView({ block: 'start' });
+      if (changed) prefetchAround(idx);
       updateIndicator();
       saveHistory();
     }
@@ -1603,8 +1626,13 @@ export function mountReader(root, photoId, query, options = {}) {
     return blob;
   }
 
+  function slotForPage(idx) {
+    if (state.mode === 'scroll') return scrollSlots[idx];
+    return pageSlot?.dataset.idx === String(idx) ? pageSlot : null;
+  }
+
   function setSlotTranslating(idx, active) {
-    const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    const slot = slotForPage(idx);
     if (!slot) return;
     if (active) slot.dataset.translating = '1';
     else delete slot.dataset.translating;
@@ -2190,7 +2218,7 @@ export function mountReader(root, photoId, query, options = {}) {
 
   function markError(idx, msg) {
     if (state.destroyed) return;
-    const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    const slot = slotForPage(idx);
     if (!slot) return;
     const ph = slot.querySelector('.ph');
     const retry = offline ? h('button', {
@@ -2212,7 +2240,7 @@ export function mountReader(root, photoId, query, options = {}) {
     }, '重新下载本章') : h('button', {
       class: 'btn', style: 'font-size:12px;padding:5px 14px',
       onclick: () => {
-        const currentSlot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+        const currentSlot = slotForPage(idx);
         if (!currentSlot || state.destroyed) return;
         dropRaw(idx); // 解码失败时不要反复复用同一份损坏缓存。
         currentSlot.dataset.mounted = '0';
@@ -2231,15 +2259,13 @@ export function mountReader(root, photoId, query, options = {}) {
   function captureScrollAnchor() {
     if (state.mode !== 'scroll' || !pages.isConnected) return null;
     const pageRect = pages.getBoundingClientRect();
-    const slots = [...pages.querySelectorAll('.slot[data-idx]')];
     // 以实际进入视口的第一张图作为锚点，而不是依赖 scroll handler
     // 异步更新的 state.cur；这样邻页加载时也能稳定保持用户当前视线。
-    const anchor = slots.find((slot) => {
-      const rect = slot.getBoundingClientRect();
-      return rect.bottom > pageRect.top + 1 && rect.top < pageRect.bottom;
-    }) || slots[0];
+    const i = lowerBoundSlot(scrollSlots, (slot) => slot.getBoundingClientRect().bottom <= pageRect.top + 1);
+    const anchor = scrollSlots[i];
     if (!anchor) return null;
-    return { anchor, top: anchor.getBoundingClientRect().top };
+    const top = anchor.getBoundingClientRect().top;
+    return top < pageRect.bottom ? { anchor, top } : null;
   }
 
   function restoreScrollAnchor(snapshot) {
@@ -2256,7 +2282,7 @@ export function mountReader(root, photoId, query, options = {}) {
   }
 
   function mountSlot(idx) {
-    const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    const slot = slotForPage(idx);
     if (!slot || state.destroyed) return;
     const rec = state.decoded.get(idx);
     if (!rec || rec.generation !== imageGeneration || rec.sourceVersion !== imageSourceVersion) return;
@@ -2522,7 +2548,7 @@ export function mountReader(root, photoId, query, options = {}) {
     translatedReadyPages.delete(idx);
     completedSeams.delete(idx);
     completedSeams.delete(idx - 1);
-    const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+    const slot = slotForPage(idx);
     if (slot) delete slot.dataset.translating;
     if (matchesRecordUrl(slot?.dataset.objectUrl, rec)) {
       slot.dataset.mounted = '0';
@@ -2553,6 +2579,7 @@ export function mountReader(root, photoId, query, options = {}) {
   function disconnectScrollObserver() {
     if (scrollObserver) scrollObserver.disconnect();
     scrollObserver = null;
+    scrollSlots = [];
   }
 
   function renderScroll() {
@@ -2562,16 +2589,17 @@ export function mountReader(root, photoId, query, options = {}) {
     setProgress(0);
     container.classList.remove('paged', 'fit-width');
     flushRetiredObjectUrls();
-    pages.replaceChildren(...state.images.map((_, i) => {
+    disconnectScrollObserver();
+    scrollSlots = state.images.map((_, i) => {
       const slot = h('div', { class: 'slot', dataset: { idx: String(i), mounted: '0' } });
       slot.append(placeholderFor(i));
       return slot;
-    }));
+    });
+    pages.replaceChildren(...scrollSlots);
     // 统一通过 mountSlot 创建图片，确保从翻页模式切回滚动时，缓存 Blob
     // 仍带有损坏检测和可重试错误态，而不是留下永久破图。
     for (const index of state.decoded.keys()) mountSlot(index);
 
-    disconnectScrollObserver();
     scrollObserver = new IntersectionObserver((entries) => {
       if (state.destroyed || state.mode !== 'scroll') return;
       const current = state.cur;
@@ -2605,7 +2633,7 @@ export function mountReader(root, photoId, query, options = {}) {
         });
       });
     }, { root: pages, rootMargin: '1000px 0px' });
-    pages.querySelectorAll('.slot').forEach((s) => scrollObserver.observe(s));
+    scrollSlots.forEach((s) => scrollObserver.observe(s));
 
     // 章节尾
     if (state.images.length) {
@@ -2925,25 +2953,23 @@ export function mountReader(root, photoId, query, options = {}) {
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
       if (state.destroyed || state.mode !== 'scroll') return;
-      const max = pages.scrollHeight - pages.clientHeight;
-      const p = max > 0 ? pages.scrollTop / max : 0;
-      setProgress(p * 100);
-      const center = pages.scrollTop + pages.clientHeight / 2;
-      let best = 0, bestDist = Infinity;
-      let bestSlot = null;
-      pages.querySelectorAll('.slot').forEach((s) => {
-        const d = Math.abs(s.offsetTop + s.offsetHeight / 2 - center);
-        if (d < bestDist) { bestDist = d; best = Number(s.dataset.idx); bestSlot = s; }
-      });
-      if (bestSlot && bestSlot.offsetHeight) {
-        state.pageOffset = Math.max(0, Math.min(1, (center - bestSlot.offsetTop) / bestSlot.offsetHeight));
+      const { scrollTop, scrollHeight, clientHeight } = pages;
+      const max = scrollHeight - clientHeight;
+      const center = scrollTop + clientHeight / 2;
+      const bestSlot = nearestReaderSlot(scrollSlots, center);
+      if (!bestSlot) return;
+      const best = Number(bestSlot.dataset.idx);
+      const height = bestSlot.offsetHeight;
+      if (height) {
+        state.pageOffset = Math.max(0, Math.min(1, (center - bestSlot.offsetTop) / height));
       }
+      setProgress(max > 0 ? scrollTop / max * 100 : 0);
       if (best !== state.cur) {
         state.cur = best;
         updateIndicator();
+        prefetchAround(best);
       }
       saveHistory();
-      prefetchAround(state.cur);
     });
   };
   pages.addEventListener('scroll', pagesScrollHandler, { passive: true });
@@ -3110,7 +3136,7 @@ export function mountReader(root, photoId, query, options = {}) {
     restoreTimer = setTimeout(() => {
       restoreTimer = null;
       if (state.destroyed || state.mode !== 'scroll') return;
-      const slot = pages.querySelector(`.slot[data-idx="${idx}"]`);
+      const slot = scrollSlots[idx];
       if (!slot) return;
       const parsedOffset = Number(offset);
       const safeOffset = Math.max(0, Math.min(1, Number.isFinite(parsedOffset) ? parsedOffset : .5));

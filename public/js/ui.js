@@ -104,8 +104,13 @@ function retryImageUrl(source, attempt) {
   return `${head}${separator}_jmw_retry=${attempt}${hash}`;
 }
 
+// 默认每个客户端有 6 条图片通道，给轮播、详情等直接加载的图片留出余量。
+const LAZY_IMAGE_LIMIT = 5;
+const OFFSCREEN_GRACE_MS = 200;
+let lazyImagesInFlight = 0;
+const pendingLazyImages = new Map();
 let retryImageObserver = null;
-const retryImageStarts = new WeakMap();
+const lazyImageVisibility = new WeakMap();
 const imageRetryCleanups = new WeakMap();
 const imageRetryRootObservers = new WeakMap();
 
@@ -117,7 +122,7 @@ function disposeImageRetryTree(root, keepRoot = null) {
   for (const image of root?.querySelectorAll?.('img') || []) dispose(image);
 }
 
-/** 刷新/替换子树也要取消旧封面；仅观察当前路由 main，不持有全局图片列表。 */
+/** 刷新/替换子树也要取消旧封面；仅观察当前路由 main。 */
 export function observeImageRetries(root) {
   if (!root || typeof MutationObserver !== 'function' || imageRetryRootObservers.has(root)) return;
   const cleanupRemoved = (records) => {
@@ -149,23 +154,42 @@ export function disposeImageRetries(root) {
 }
 
 
+function pumpLazyImages() {
+  const available = LAZY_IMAGE_LIMIT - lazyImagesInFlight;
+  if (available <= 0 || !pendingLazyImages.size) return;
+  // 只检查预加载范围内的候选项。先读后写，快速滚动时优先供给新视口。
+  const visible = [], nearby = [];
+  for (const image of pendingLazyImages.keys()) {
+    if (image.isConnected === false) {
+      pendingLazyImages.delete(image);
+      continue;
+    }
+    const rect = image.getBoundingClientRect?.();
+    const onScreen = !rect || (rect.bottom > 0 && rect.top < globalThis.innerHeight
+      && rect.right > 0 && rect.left < globalThis.innerWidth);
+    (onScreen ? visible : nearby).push(image);
+    if (visible.length === available) break;
+  }
+  for (const image of visible.concat(nearby).slice(0, available)) {
+    const start = pendingLazyImages.get(image);
+    pendingLazyImages.delete(image);
+    start();
+  }
+}
+
 function getRetryImageObserver() {
   if (retryImageObserver || typeof IntersectionObserver !== 'function') return retryImageObserver;
   retryImageObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const target = entry.target;
+      if (!lazyImageVisibility.has(target)) continue;
       if (target.isConnected === false) {
-        retryImageObserver.unobserve(target);
-        retryImageStarts.delete(target);
+        imageRetryCleanups.get(target)?.();
         continue;
       }
-      if (!entry.isIntersecting && Number(entry.intersectionRatio || 0) <= 0) continue;
-      const start = retryImageStarts.get(target);
-      if (!start) continue;
-      retryImageStarts.delete(target);
-      retryImageObserver.unobserve(target);
-      start();
+      lazyImageVisibility.get(target)?.(entry.isIntersecting || entry.intersectionRatio > 0);
     }
+    pumpLazyImages();
   }, { rootMargin: '300px 200px' });
   return retryImageObserver;
 }
@@ -189,44 +213,59 @@ export function installImageRetry(image, source, options = {}) {
   let attempts = 0;
   let timer = null;
   let finished = false;
-  let disposed = false;
   let started = false;
   let observer = null;
+  let inRange = false;
+  let inFlight = false;
+  let offscreenTimer = null;
 
+  const releaseSlot = () => {
+    clearTimeout(offscreenTimer);
+    offscreenTimer = null;
+    if (!inFlight) return;
+    inFlight = false;
+    lazyImagesInFlight--;
+    // 先让本轮同步的路由清理完成，不能在移除整棵树时补发旧请求。
+    if (pendingLazyImages.size) queueMicrotask(pumpLazyImages);
+  };
   const clearTimer = () => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
   };
+  const finish = () => {
+    finished = true;
+    clearTimer();
+    observer?.unobserve(image);
+    lazyImageVisibility.delete(image);
+    pendingLazyImages.delete(image);
+    imageRetryCleanups.delete(image);
+    releaseSlot();
+    image.removeEventListener?.('load', onLoad);
+    image.removeEventListener?.('error', onError);
+  };
   const markBroken = () => {
     if (finished) return;
-    finished = true;
-    imageRetryCleanups.delete(image);
-    clearTimer();
-    if (observer) observer.unobserve(image);
-    retryImageStarts.delete(image);
+    finish();
     image.classList?.add('is-broken');
     image.parentElement?.classList?.add('is-broken');
     image.removeAttribute?.('src');
     if (typeof options.onBroken === 'function') options.onBroken(image);
   };
   const onLoad = () => {
-    if (finished) return;
-    finished = true;
-    imageRetryCleanups.delete(image);
-    clearTimer();
-    if (observer) observer.unobserve(image);
-    retryImageStarts.delete(image);
+    if (finished || (observer && !inFlight)) return;
+    finish();
     image.classList?.remove('is-retrying');
     if (typeof options.onLoad === 'function') options.onLoad(image);
   };
   const onError = () => {
-    if (finished) return;
+    if (finished || (observer && !inFlight)) return;
     if (!original || attempts >= maxRetries) {
       markBroken();
       return;
     }
+    releaseSlot();
     const retry = ++attempts;
     image.classList?.add('is-retrying');
     clearTimer();
@@ -234,30 +273,29 @@ export function installImageRetry(image, source, options = {}) {
       timer = null;
       // 路由离开后节点可能已经脱离文档，不再制造新的网络请求。
       if (finished || image.isConnected === false) return;
-      image.setAttribute('src', retryImageUrl(original, retry));
+      if (!observer) start();
+      else if (inRange) {
+        pendingLazyImages.set(image, start);
+        pumpLazyImages();
+      }
     }, delays[Math.min(retry - 1, delays.length - 1)] || 1000);
   };
 
   const start = () => {
-    if (finished || started || !original) return;
+    if (finished || inFlight || !original) return;
+    if (observer) {
+      inFlight = true;
+      lazyImagesInFlight++;
+      // 已由观察器决定加载时机，避免浏览器再次延迟而长时间占着槽位。
+      image.loading = 'eager';
+    }
     started = true;
-    image.setAttribute('src', original);
+    image.setAttribute('src', attempts ? retryImageUrl(original, attempts) : original);
   };
   const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    const ownsImage = imageRetryCleanups.get(image) === dispose;
-    const cancelRequest = ownsImage && started && !finished;
-    finished = true;
-    clearTimer();
-    if (ownsImage) {
-      if (observer) observer.unobserve(image);
-      retryImageStarts.delete(image);
-      imageRetryCleanups.delete(image);
-    }
-    image.removeEventListener?.('load', onLoad);
-    image.removeEventListener?.('error', onError);
-    if (cancelRequest) image.removeAttribute?.('src');
+    if (finished || imageRetryCleanups.get(image) !== dispose) return;
+    finish();
+    if (started) image.removeAttribute?.('src');
   };
   imageRetryCleanups.set(image, dispose);
   image.addEventListener('load', onLoad);
@@ -265,7 +303,22 @@ export function installImageRetry(image, source, options = {}) {
   if (original) {
     observer = options.lazy ? getRetryImageObserver() : null;
     if (observer) {
-      retryImageStarts.set(image, start);
+      lazyImageVisibility.set(image, (near) => {
+        inRange = near;
+        clearTimeout(offscreenTimer);
+        offscreenTimer = null;
+        if (near) {
+          if (!inFlight && timer === null) pendingLazyImages.set(image, start);
+          return;
+        }
+        pendingLazyImages.delete(image);
+        // 短暂划出不打断下载；已滚远且新视口在等待时，撤回旧请求而非累加重试。
+        if (inFlight) offscreenTimer = setTimeout(() => {
+          if (inRange || !inFlight || !pendingLazyImages.size) return;
+          releaseSlot();
+          image.removeAttribute('src');
+        }, OFFSCREEN_GRACE_MS);
+      });
       observer.observe(image);
     } else start();
   } else markBroken();

@@ -4,7 +4,7 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v38';
+const CACHE_VERSION = 'jmw-shell-v39';
 const SHELL = [
   '/',
   '/index.html',

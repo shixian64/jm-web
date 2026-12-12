@@ -21,6 +21,7 @@ function deferred() {
   const readerPath = path.resolve(__dirname, '..', 'public', 'js', 'reader.js');
   const readerUrl = pathToFileURL(readerPath).href;
   const {
+    nearestReaderSlot,
     readerPrefetchOrder,
     filterReaderPrefetchWindow,
     scheduleReaderPrefetch,
@@ -35,6 +36,28 @@ function deferred() {
   } = await import(readerUrl);
   const descrambleUrl = pathToFileURL(path.resolve(__dirname, '..', 'public', 'js', 'descramble.js')).href;
   const { validateDecodeDimensions } = await import(descrambleUrl);
+
+  // 不等高页、图片载入后的重排、恰好处于两页中间，都应与旧的全量扫描一致。
+  const slots = [{ offsetTop: 0, offsetHeight: 200 }, { offsetTop: 200, offsetHeight: 100 },
+    { offsetTop: 300, offsetHeight: 910 }, { offsetTop: 1210, offsetHeight: 20 }];
+  assert.strictEqual(nearestReaderSlot([], 0), undefined);
+  assert.strictEqual(nearestReaderSlot(slots, 175), slots[0]);
+  for (const height of [200, 401]) {
+    slots[0].offsetHeight = height;
+    for (let i = 1; i < slots.length; i++) slots[i].offsetTop = slots[i - 1].offsetTop + slots[i - 1].offsetHeight;
+    for (let center = -25; center < 1600; center += 5) {
+      const dist = (s) => Math.abs(s.offsetTop + s.offsetHeight / 2 - center);
+      const expected = slots.reduce((a, b) => dist(b) < dist(a) ? b : a);
+      assert.strictEqual(nearestReaderSlot(slots, center), expected);
+    }
+  }
+  let layoutReads = 0;
+  const longChapter = Array.from({ length: 2000 }, (_, i) => ({
+    get offsetTop() { layoutReads++; return i * 800; },
+    get offsetHeight() { layoutReads++; return 800; },
+  }));
+  assert.strictEqual(nearestReaderSlot(longChapter, 1800 * 800 + 400), longChapter[1800]);
+  assert.ok(layoutReads <= 30, '长章节定位不能逐页读取布局');
 
   assert.strictEqual(blobByteSize({ size: 1024 }), 1024);
   assert.strictEqual(blobByteSize({ size: 0 }), 0);
@@ -112,6 +135,30 @@ function deferred() {
 
   // 原图路径不得为了读取尺寸调用 createImageBitmap 做一次完整预解码。
   const source = fs.readFileSync(readerPath, 'utf8');
+  // 跑实际滚动处理器，页内仍需记录偏移和阅读历史，但不应反复作废当前预取任务。
+  const scrollStart = source.indexOf('  const pagesScrollHandler = ');
+  const scrollEnd = source.indexOf("  pages.addEventListener('scroll', pagesScrollHandler", scrollStart);
+  assert.ok(scrollStart >= 0 && scrollEnd > scrollStart);
+  const pages = { scrollTop: 0, scrollHeight: 1600000, clientHeight: 400 };
+  const stateForScroll = { mode: 'scroll', cur: 0 };
+  const prefetches = [];
+  let frame, saves = 0;
+  const onScroll = require('node:vm').runInNewContext(source.slice(scrollStart, scrollEnd) + 'pagesScrollHandler', {
+    state: stateForScroll, pages, scrollSlots: longChapter.map((s, idx) => ({
+      dataset: { idx: String(idx) }, offsetTop: s.offsetTop, offsetHeight: s.offsetHeight,
+    })),
+    nearestReaderSlot, scrollRaf: 0, requestAnimationFrame(fn) { frame = fn; return 1; },
+    setProgress() {}, updateIndicator() {}, saveHistory() { saves++; },
+    prefetchAround(idx) { prefetches.push(idx); },
+  });
+  for (const top of [10, 20, 30, 800, 900, 1200000, 1200040, 0]) {
+    pages.scrollTop = top;
+    onScroll();
+    frame();
+  }
+  assert.deepStrictEqual(prefetches, [1, 1500, 0]);
+  assert.strictEqual(saves, 8);
+  assert.strictEqual(stateForScroll.pageOffset, 0.25);
   const decodeStart = source.indexOf('async function doDecode');
   const decodeEnd = source.indexOf('\n  function waitForDecodeSlot', decodeStart);
   assert.ok(decodeStart >= 0 && decodeEnd > decodeStart);

@@ -320,6 +320,38 @@ function jsonResponse(body, status = 200) {
   assert.strictEqual(movedCover.attributes.src, '/api/img?path=new-route');
   disposeImageRetries(routeRoot);
   assert.strictEqual(watched.size, 0);
+
+  // 模拟同一帧大量封面进入预加载范围；首屏优先，离屏、退避和销毁都应交还槽位。
+  const covers = Array.from({ length: 12 }, (_, i) => {
+    const image = new FakeElement('img');
+    if (i === 0) image.getBoundingClientRect = () => ({ top: -200, bottom: -100, left: 0, right: 90 });
+    installImageRetry(image, '/cover/' + i, { lazy: true, delays: [100] });
+    return image;
+  });
+  const intersect = (images, isIntersecting) => imageObserverCallback(images.map(target => ({ target, isIntersecting })));
+  const hasSrc = (image) => !!image.attributes.src;
+  intersect(covers, true);
+  assert.deepStrictEqual(covers.filter(hasSrc), covers.slice(1, 6), '优先可见封面，且同时最多 5 张');
+  intersect([covers[6]], false);
+  covers[1].onerror();
+  intersect([covers[1]], false);
+  await Promise.resolve();
+  assert(hasSrc(covers[7]) && !hasSrc(covers[6]), '重试退避不占槽，已离屏的排队项不可启动');
+  intersect([covers[2], covers[3]], false);
+  intersect([covers[3]], true);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert(!hasSrc(covers[2]) && hasSrc(covers[8]), '持续离屏需让出槽位');
+  assert(hasSrc(covers[3]), '短暂划出又回到视口不应中断');
+  assert.strictEqual(covers[1].attributes.src, '/cover/1', '离屏重试等到重新可见');
+  intersect([covers[1], covers[2]], true);
+  for (const image of [covers[3], covers[4], covers[5], covers[7], covers[8]]) image.onload();
+  await Promise.resolve();
+  assert.match(covers[1].attributes.src, /_jmw_retry=1/);
+  assert.strictEqual(covers[2].attributes.src, '/cover/2', '重新进入视口不消耗失败重试次数');
+  disposeImageRetries({ querySelectorAll: () => covers });
+  await Promise.resolve();
+  assert.strictEqual(watched.size, 0);
+  assert(!hasSrc(covers[0]), '整棵树销毁时不得启动剩余排队项');
   delete global.MutationObserver;
   delete global.IntersectionObserver;
   const cleanupAppSource = require('fs').readFileSync(path.resolve(__dirname, '../public/js/app.js'), 'utf8');
