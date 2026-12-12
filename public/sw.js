@@ -4,7 +4,11 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v39';
+const CACHE_VERSION = 'jmw-shell-v40';
+const ALTERNATE = CACHE_VERSION + '-alternate';
+const CONTROL = CACHE_VERSION + '-control';
+const CACHE_NAMES = [CACHE_VERSION, ALTERNATE, CONTROL];
+const ACTIVE_KEY = '/.jmw-shell-active';
 const SHELL = [
   '/',
   '/index.html',
@@ -60,56 +64,64 @@ function precache() {
   return precacheInFlight;
 }
 
+function noStore(response) {
+  return /(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('cache-control') || '');
+}
+
+// 对齐 lib/static-assets.js：SHA-256 的前 12 个字节即 16 个 base64url 字符。
+async function contentHash(data) {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  return btoa(String.fromCharCode(...bytes.subarray(0, 12))).replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function shellFingerprint(html) {
+  return /<meta name="jmw-shell" content="([A-Za-z0-9_-]{16})">/.exec(html)?.[1];
+}
+
+async function verifySnapshot(responses) {
+  const entries = new Map(responses);
+  const index = await entries.get('/index.html').clone().text();
+  const expected = shellFingerprint(index);
+  if (!expected || index !== await entries.get('/').clone().text()) throw new Error('无法预缓存：入口版本不一致');
+  const assets = responses.filter(([url]) => /\.(?:js|css)$/.test(url));
+  const hashes = await Promise.all(assets.map(async ([url, response]) =>
+    url + '=' + await contentHash(await response.clone().arrayBuffer())));
+  const actual = await contentHash(new TextEncoder().encode(JSON.stringify(hashes.sort())));
+  if (actual !== expected) throw new Error('无法预缓存：静态资源与入口版本不一致');
+}
+
+async function activeName() {
+  const control = await caches.open(CONTROL);
+  const pointer = await control.match(ACTIVE_KEY);
+  return pointer && await pointer.text() === ALTERNATE ? ALTERNATE : CACHE_VERSION;
+}
+
+function otherName(name) {
+  return name === CACHE_VERSION ? ALTERNATE : CACHE_VERSION;
+}
+
 async function populateShellCache() {
-  const stagingName = `${CACHE_VERSION}-staging`;
-  const existingNames = await caches.keys();
-  const targetExisted = existingNames.includes(CACHE_VERSION);
-  await caches.delete(stagingName).catch(() => {});
+  const responses = await Promise.all(SHELL.map(async (url) => {
+    const response = await fetch(url, { cache: 'reload', credentials: 'same-origin' });
+    if (noStore(response) || !await isShellResponse(url, response)) throw new Error('无法预缓存 ' + url);
+    return [url, response];
+  }));
+  await verifySnapshot(responses);
+
+  // Cache Storage 没有原子 rename。只写非活动槽，所有资源落盘后再原子替换一个指针；
+  // 即使写入中断或配额不足，读取方也只会看到上一套完整外壳。
+  const target = otherName(await activeName());
+  await caches.delete(target);
   try {
-    const responses = await Promise.all(SHELL.map(async (url) => {
-      const response = await fetch(url, { cache: 'reload', credentials: 'same-origin' });
-      if (!await isShellResponse(url, response)) throw new Error(`无法预缓存 ${url}（${response.status}，响应无效）`);
-      return [url, response];
-    }));
-
-    // 先完整写入临时缓存；任一核心模块失败时，当前可用版本保持不动。
-    const staging = await caches.open(stagingName);
-    const staged = await Promise.allSettled(responses.map(([url, response]) => staging.put(url, response)));
-    const stageFailure = staged.find((result) => result.status === 'rejected');
-    if (stageFailure) throw stageFailure.reason;
-
-    const target = await caches.open(CACHE_VERSION);
-    // Cache Storage 没有原子 rename；刷新已经存在的同版本缓存时先保存
-    // 外壳键快照，复制中途失败即可回滚，避免留下新旧模块混合的半套缓存。
-    const previous = targetExisted
-      ? await Promise.all(SHELL.map(async (url) => [url, await target.match(url)]))
-      : null;
-    const copied = await Promise.allSettled(SHELL.map(async (url) => {
-      const response = await staging.match(url);
-      if (!response) throw new Error(`临时缓存缺少 ${url}`);
-      await target.put(url, response);
-    }));
-    const copyFailure = copied.find((result) => result.status === 'rejected');
-    if (copyFailure) {
-      if (!targetExisted) {
-        // 首次安装不能留下同版本的半套外壳。
-        await caches.delete(CACHE_VERSION).catch(() => {});
-      } else {
-        // 尝试逐键恢复旧快照；若存储本身持续失败，删除目标缓存比继续
-        // 提供混合版本更安全，下一次在线导航会重新建立完整缓存。
-        const restored = await Promise.allSettled(previous.map(async ([url, response]) => {
-          if (response) return target.put(url, response.clone());
-          if (typeof target.delete !== 'function') throw new Error('Cache.delete 不可用');
-          return target.delete(url);
-        }));
-        if (restored.some((result) => result.status === 'rejected')) {
-          await caches.delete(CACHE_VERSION).catch(() => {});
-        }
-      }
-      throw copyFailure.reason;
-    }
-  } finally {
-    await caches.delete(stagingName).catch(() => {});
+    const staging = await caches.open(target);
+    const writes = await Promise.allSettled(responses.map(([url, response]) => staging.put(url, response)));
+    const failure = writes.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    const control = await caches.open(CONTROL);
+    await control.put(ACTIVE_KEY, new Response(target));
+  } catch (err) {
+    await caches.delete(target).catch(() => {});
+    throw err;
   }
 }
 
@@ -121,7 +133,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const names = await caches.keys();
-    await Promise.all(names.filter((name) => name.startsWith('jmw-shell-') && name !== CACHE_VERSION).map((name) => caches.delete(name)));
+    await Promise.all(names.filter((name) => name.startsWith('jmw-shell-') && !CACHE_NAMES.includes(name)).map((name) => caches.delete(name)));
     await self.clients.claim();
   })());
 });
@@ -130,7 +142,10 @@ self.addEventListener('message', (event) => {
   const type = event.data && event.data.type;
   if (type === 'PRECACHE_SHELL') event.waitUntil(precache());
   if (type === 'SKIP_WAITING') self.skipWaiting();
-  if (type === 'CLEAR_SHELL_CACHE') event.waitUntil(caches.delete(CACHE_VERSION));
+  if (type === 'CLEAR_SHELL_CACHE') event.waitUntil((async () => {
+    if (precacheInFlight) await precacheInFlight.catch(() => {});
+    await Promise.all(CACHE_NAMES.map((name) => caches.delete(name)));
+  })());
 });
 
 function isAppEntryUrl(value) {
@@ -181,24 +196,27 @@ async function isShellResponse(value, response) {
 
 async function openShellCache() {
   try {
-    return await caches.open(CACHE_VERSION);
+    return await caches.open(await activeName());
   } catch (_) {
     return null;
   }
 }
 
-async function navigationResponse(request) {
+async function refreshSnapshot(request, response) {
+  if (!await isAppEntryHtml(request, response)) return;
+  const html = await response.text();
+  if (!shellFingerprint(html)) return;
   const cache = await openShellCache();
+  const current = cache && await cache.match('/index.html');
+  if (cache && (!current || html !== await current.text())) await precache();
+}
+
+async function navigationResponse(request, event) {
+  let response;
   try {
-    const response = await fetch(request);
-    // 只允许真正的根入口 HTML 刷新离线首页。导航到 JS/CSS 等静态资源时，
-    // request.mode 同样可能是 navigate，不能因此把资源正文写入 /index.html。
-    if (cache && await isAppEntryHtml(request, response)) {
-      await cache.put('/index.html', response.clone()).catch(() => {});
-    }
-    return response;
+    response = await fetch(request);
   } catch (_) {
-    // 限定当前版本缓存，避免升级窗口内命中旧版或其他 Cache Storage 的同名键。
+    const cache = await openShellCache();
     if (cache) {
       try {
         return (await cache.match('/index.html')) || (await cache.match('/')) || Response.error();
@@ -206,40 +224,53 @@ async function navigationResponse(request) {
     }
     return Response.error();
   }
+  // 在线先直返，不能用单次导航的 HTML 单独覆盖离线入口。
+  if (isAppEntryUrl(request.url) && !noStore(response)) {
+    event.waitUntil(refreshSnapshot(request, response.clone()).catch(() => {}));
+  }
+  return response;
 }
 
-// 入口 HTML 的 import map 把模块映射为 `?v=<内容哈希>`；只认这一种 query。
+// 入口 HTML 的 import map 把模块映射为内容哈希；不认其他 query。
 function isVersionedRequest(url) {
-  const keys = [...url.searchParams.keys()];
-  return keys.length === 1 && keys[0] === 'v' && /^[A-Za-z0-9_-]{8,64}$/.test(url.searchParams.get('v'));
+  return /\.(?:js|css)$/.test(url.pathname) && /^\?v=[A-Za-z0-9_-]{16}$/.test(url.search);
+}
+
+async function matchesVersion(url, response) {
+  return await contentHash(await response.clone().arrayBuffer()) === url.searchParams.get('v');
+}
+
+async function cachedStatic(url, versioned) {
+  try {
+    const active = await activeName();
+    // 旧标签页可能还在请求切换前的模块；只允许哈希完全匹配的副本跨槽回退。
+    for (const name of versioned ? [active, otherName(active)] : [active]) {
+      const entry = await (await caches.open(name)).match(url.pathname);
+      if (entry && !noStore(entry) && (!versioned || await matchesVersion(url, entry))) return entry;
+    }
+  } catch (_) {}
+  return null;
 }
 
 async function staticResponse(request) {
   const url = new URL(request.url);
   const shellPath = url.origin === self.location.origin && SHELL.includes(url.pathname);
   const versioned = shellPath && isVersionedRequest(url);
-  // 外壳仅以 SHELL 中的无 query 路径为键；版本化请求写回同一路径，
-  // 不缓存任意资源或无限 query 变体。
   const cacheable = shellPath && (!url.search || versioned);
-  const cache = cacheable ? await openShellCache() : null;
-  let cached;
-  if (cache) {
-    try { cached = await cache.match(url.pathname); } catch (_) {}
-  }
+  let response;
   try {
-    // 无版本 URL 在线时先做 ETag 协商，部署新静态文件后立即生效；
-    // 版本化 URL 内容不可变，交给浏览器 HTTP 缓存（服务端 immutable），
-    // 避免每次启动都对全部模块逐个回源校验。断网时都回退离线副本。
-    const response = versioned ? await fetch(request) : await fetch(request, { cache: 'no-cache' });
-    const valid = !cacheable || await isShellResponse(request.url, response);
-    if (cache && valid && response.type === 'basic') {
-      // 把写缓存纳入 respondWith 生命周期，不能让 worker 提前终止后台 put。
-      await cache.put(url.pathname, response.clone()).catch(() => {});
+    // 版本化 URL 交给 immutable HTTP 缓存；单次响应（尤其是 no-store）绝不写回外壳。
+    response = versioned ? await fetch(request) : await fetch(request, { cache: 'no-cache' });
+    if (!cacheable) return response;
+    if (await isShellResponse(request.url, response)) {
+      if (!versioned || await matchesVersion(url, response)) return response;
+      // 回滚时旧 ?v= 可能收到 200 + 当前字节。不能把它当成请求的那一版。
+      response = null;
     }
-    return (response.ok && valid) || !cached ? response : cached;
   } catch (_) {
-    return cached || Response.error();
+    response = null;
   }
+  return (cacheable && await cachedStatic(url, versioned)) || response || Response.error();
 }
 
 self.addEventListener('fetch', (event) => {
@@ -250,7 +281,7 @@ self.addEventListener('fetch', (event) => {
   // 会话、设置、图片代理一律网络直连；离线正文只从 IndexedDB 读取。
   if (url.pathname === '/api' || url.pathname.startsWith('/api/') || url.pathname === '/healthz') return;
   if (request.mode === 'navigate') {
-    event.respondWith(navigationResponse(request));
+    event.respondWith(navigationResponse(request, event));
     return;
   }
   if (/\.(?:js|mjs|css|html|webmanifest|svg|png|jpe?g|webp|gif|ico|woff2?)$/i.test(url.pathname)) {

@@ -4,6 +4,8 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { webcrypto } = require('crypto');
+const { contentHash, createStaticAssets } = require('../lib/static-assets');
 
 const ROOT = path.join(__dirname, '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -75,16 +77,19 @@ function createWorkerHarness(initialFetch) {
   const context = vm.createContext({
     URL,
     Response,
+    crypto: webcrypto,
+    btoa, TextEncoder,
     caches: cacheStorage,
     fetch: (...args) => fetchImpl(...args),
     self,
   });
-  vm.runInContext(`${workerSource}\n;globalThis.__swTest = { CACHE_VERSION, SHELL, precache, navigationResponse, staticResponse };`, context,
+  vm.runInContext(`${workerSource}\n;globalThis.__swTest = { CACHE_VERSION, SHELL, precache, navigationResponse, staticResponse, openShellCache };`, context,
     { filename: path.join(PUBLIC, 'sw.js') });
 
   return {
     cacheStorage,
     cacheVersion: context.__swTest.CACHE_VERSION,
+    activeCache: () => context.__swTest.openShellCache(),
     shell: Array.from(context.__swTest.SHELL),
     setFetch(next) {
       fetchImpl = next;
@@ -95,18 +100,35 @@ function createWorkerHarness(initialFetch) {
     async precache() {
       return context.__swTest.precache();
     },
+    async lifecycle(type, data) {
+      const jobs = [];
+      listeners.get(type)({ data, waitUntil(promise) { jobs.push(promise); } });
+      await Promise.all(jobs);
+    },
+    intercepted(pathname) {
+      let intercepted = false;
+      listeners.get('fetch')({
+        request: { method: 'GET', mode: 'cors', url: new URL(pathname, ORIGIN).href },
+        respondWith() { intercepted = true; },
+      });
+      return intercepted;
+    },
     async navigate(pathname) {
       const listener = listeners.get('fetch');
       assert(listener, 'Service Worker 必须注册 fetch 处理器');
       let responsePromise;
+      const background = [];
       listener({
         request: { method: 'GET', mode: 'navigate', url: new URL(pathname, ORIGIN).href },
+        waitUntil(promise) { background.push(promise); },
         respondWith(value) {
           responsePromise = Promise.resolve(value);
         },
       });
       assert(responsePromise, `导航 ${pathname} 必须由 Service Worker 响应`);
-      return responsePromise;
+      const response = await responsePromise;
+      await Promise.all(background);
+      return response;
     },
     async staticRequest(pathname) {
       return context.__swTest.staticResponse({
@@ -123,11 +145,16 @@ function networkResponse(body, contentType, responseUrl = '') {
   return response;
 }
 
+const codePaths = ['js', 'css'].flatMap((dir) => fs.readdirSync(path.join(PUBLIC, dir))
+  .filter((file) => /\.(?:js|css)$/.test(file)).map((file) => '/' + dir + '/' + file));
 function shellResponse(request, prefix = 'shell') {
   const url = typeof request === 'string' ? request : request.url;
   const pathname = new URL(url, ORIGIN).pathname;
   if (pathname === '/' || pathname === '/index.html') {
-    return networkResponse(fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8'), 'text/html', url);
+    const digest = contentHash(JSON.stringify(codePaths.map((name) => name + '=' + contentHash(prefix + ':' + name)).sort()));
+    const html = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8')
+      .replace('</head>', '<meta name="jmw-shell" content="' + digest + '"></head>');
+    return networkResponse(html, 'text/html', url);
   }
   const mime = pathname.endsWith('.js') ? 'text/javascript'
     : pathname.endsWith('.css') ? 'text/css'
@@ -162,7 +189,7 @@ function collectModuleDependencies(entry) {
 }
 
 function verifyShellInventory(shell) {
-  assert.match(workerSource, /const CACHE_VERSION = 'jmw-shell-v39'/, '外壳/版本化模块策略变更必须升级缓存版本');
+  assert.match(workerSource, /const CACHE_VERSION = 'jmw-shell-v40'/, '外壳/版本化模块策略变更必须升级缓存版本');
   const shellSet = new Set(shell);
   assert.strictEqual(shellSet.size, shell.length, 'SHELL 不得包含重复缓存键');
   assert(shellSet.has('/js/navigation.js'), 'SHELL 必须包含 app.js 的 navigation.js 依赖');
@@ -202,10 +229,20 @@ function verifyShellInventory(shell) {
     throw new Error('测试尚未配置网络响应');
   });
   verifyShellInventory(harness.shell);
+  for (const path of ['/api/session.js', '/api/images/test.png', '/healthz', 'https://other.test/js/app.js']) {
+    assert.strictEqual(harness.intercepted(path), false, '外壳不得接管 API、健康检查或跨域请求');
+  }
 
   const cache = await harness.cacheStorage.open(harness.cacheVersion);
   const knownGood = '<!doctype html><title>known-good-shell</title>';
   await cache.put('/index.html', networkResponse(knownGood, 'text/html; charset=utf-8'));
+  const stale = networkResponse('current-release', 'text/javascript');
+  stale.headers.set('Cache-Control', 'private, No-Store');
+  await cache.put('/js/app.js', networkResponse('original', 'text/javascript'));
+  harness.setFetch(async () => stale);
+  const staleFallback = await harness.staticRequest('/js/app.js?v=' + contentHash('original'));
+  assert.strictEqual(await staleFallback.text(), 'original', '不能用其他版本的响应替换当前模块');
+  assert.strictEqual(await (await cache.match('/js/app.js')).text(), 'original', 'no-store 不得写入离线外壳');
 
   // 复现原缺陷：地址栏导航到 JS 时 mode=navigate，但不得覆盖离线首页。
   harness.setFetch(async () => networkResponse('console.log("asset")', 'text/javascript'));
@@ -239,9 +276,9 @@ function verifyShellInventory(shell) {
 
   const refreshed = realIndex;
   harness.setFetch(async () => networkResponse(refreshed, 'text/html; charset=UTF-8'));
-  await harness.navigate('/index.html?deploy=next');
-  assert.strictEqual(await (await cache.match('/index.html')).text(), refreshed,
-    '合法入口 HTML 应更新离线首页');
+  assert.strictEqual(await (await harness.navigate('/index.html?deploy=next')).text(), refreshed);
+  assert.strictEqual(await (await cache.match('/index.html')).text(), knownGood,
+    '合法入口 HTML 也不能单独替换整套离线快照中的首页');
 
   // 服务端把入口改写为内联 `import "/js/app.js"`（经 import map 走版本化 URL）后，
   // 该 HTML 同样是合法入口；内联脚本若导入其他模块则不算。
@@ -251,13 +288,13 @@ function verifyShellInventory(shell) {
   );
   assert.notStrictEqual(rewritten, realIndex, '测试前提：源 index.html 含模块入口脚本');
   harness.setFetch(async () => networkResponse(rewritten, 'text/html'));
-  await harness.navigate('/');
-  assert.strictEqual(await (await cache.match('/index.html')).text(), rewritten,
-    '服务端改写后的内联入口 HTML 应更新离线首页');
+  assert.strictEqual(await (await harness.navigate('/')).text(), rewritten);
+  assert.strictEqual(await (await cache.match('/index.html')).text(), knownGood,
+    '没有对应整套资源的改写入口也不应覆盖离线首页');
   const foreignImport = rewritten.replace('import "/js/app.js";', 'import "/js/evil.js";');
   harness.setFetch(async () => networkResponse(foreignImport, 'text/html'));
   await harness.navigate('/');
-  assert.strictEqual(await (await cache.match('/index.html')).text(), rewritten,
+  assert.strictEqual(await (await cache.match('/index.html')).text(), knownGood,
     '内联脚本导入的不是 /js/app.js 时不得视为应用入口');
 
   // 旧版本缓存先插入一个污染项；断网时必须只读取当前 CACHE_VERSION。
@@ -345,74 +382,120 @@ function verifyShellInventory(shell) {
   await failedInstallHarness.precache(); // 失败的 single-flight 也必须释放。
 
   const staticCacheHarness = createWorkerHarness((request) => shellResponse(request));
-  const boundedCache = await staticCacheHarness.cacheStorage.open(staticCacheHarness.cacheVersion);
+  await staticCacheHarness.precache();
+  const boundedCache = await staticCacheHarness.activeCache();
   await staticCacheHarness.staticRequest('/js/app.js');
   assert.ok(await boundedCache.match('/js/app.js'), '合法模块必须可离线缓存');
   staticCacheHarness.setFetch(async () => networkResponse('<html>proxy error</html>', 'text/html'));
   const validFallback = await staticCacheHarness.staticRequest('/js/app.js');
-  assert.strictEqual(await validFallback.text(), 'shell:https://jm-web.test/js/app.js',
+  assert.strictEqual(await validFallback.text(), 'shell:/js/app.js',
     '错误 MIME 的 HTTP 200 必须使用现有模块，而不是破坏启动');
-  assert.strictEqual(await (await boundedCache.match('/js/app.js')).text(), 'shell:https://jm-web.test/js/app.js');
+  assert.strictEqual(await (await boundedCache.match('/js/app.js')).text(), 'shell:/js/app.js');
   staticCacheHarness.setFetch((request) => shellResponse(request));
   for (let index = 0; index < 12; index++) {
     await staticCacheHarness.staticRequest(`/js/app.js?nonce=${index}`);
     await staticCacheHarness.staticRequest(`/not-shell-${index}.js`);
   }
-  assert.strictEqual(boundedCache.entries.size, 1, '随机路径和 query 不得无限扩张离线外壳缓存');
+  assert.strictEqual(boundedCache.entries.size, staticCacheHarness.shell.length, '随机路径和 query 不得无限扩张离线外壳缓存');
 
-  // import map 版本化模块：不强制 no-cache 回源（交给 immutable HTTP 缓存），
-  // 成功响应写回同一路径的外壳键，断网时按路径回退。
-  const versionedInits = [];
-  const versionedHarness = createWorkerHarness(async (request, init) => {
-    versionedInits.push(init);
-    return shellResponse(request, 'versioned');
+  const versioned = createWorkerHarness((request) => shellResponse(request, 'old'));
+  await versioned.precache();
+  const oldSlot = await versioned.activeCache();
+  const oldHtml = await (await oldSlot.match('/index.html')).text();
+  const oldUrl = '/js/api.js?v=' + contentHash('old:/js/api.js');
+  const newUrl = '/js/api.js?v=' + contentHash('new:/js/api.js');
+  const inits = [];
+  versioned.setFetch(async (request, init) => {
+    inits.push(init);
+    return networkResponse('new:/js/api.js', 'text/javascript', request.url);
   });
-  const versionedCache = await versionedHarness.cacheStorage.open(versionedHarness.cacheVersion);
-  const versionedResponse = await versionedHarness.staticRequest('/js/api.js?v=AbCdEf123456_-xy');
-  assert.strictEqual(await versionedResponse.text(), 'versioned:https://jm-web.test/js/api.js?v=AbCdEf123456_-xy');
-  assert.strictEqual(versionedInits[0], undefined, '版本化模块不得附加 cache: no-cache');
-  assert.strictEqual(await (await versionedCache.match('/js/api.js')).text(),
-    'versioned:https://jm-web.test/js/api.js?v=AbCdEf123456_-xy', '版本化模块应写回无 query 外壳键');
-  assert.strictEqual(versionedCache.entries.size, 1, '版本化请求不得新增 query 缓存键');
-  await versionedHarness.staticRequest('/js/api.js');
-  assert.strictEqual(versionedInits[1] && versionedInits[1].cache, 'no-cache', '无版本 URL 仍需 ETag 协商');
-  versionedHarness.setFetch(async () => { throw new TypeError('offline'); });
-  const versionedOffline = await versionedHarness.staticRequest('/js/api.js?v=ZZZZZZZZZZZZ');
-  assert.match(await versionedOffline.text(), /^versioned:/, '断网时版本化模块按路径回退离线副本');
-  for (const search of ['?v=short', '?v=AbCdEf123456&x=1', '?x=AbCdEf123456']) {
-    versionedHarness.setFetch((request) => shellResponse(request, 'other'));
-    await versionedHarness.staticRequest(`/js/store.js${search}`);
-  }
-  assert.ok(!(await versionedCache.match('/js/store.js')), '非版本化 query 不得写入外壳缓存');
+  assert.strictEqual(await (await versioned.staticRequest(newUrl)).text(), 'new:/js/api.js');
+  assert.strictEqual(inits[0], undefined, '版本化模块应使用 immutable HTTP 缓存');
+  await versioned.staticRequest('/js/api.js');
+  assert.strictEqual(inits[1].cache, 'no-cache', '无版本 URL 仍需 ETag 协商');
+  assert.strictEqual(await (await oldSlot.match('/js/api.js')).text(), 'old:/js/api.js', '单个模块不能改动离线快照');
+  assert.strictEqual(await (await versioned.staticRequest(oldUrl)).text(), 'old:/js/api.js', '代理丢失 no-store 也不能混用版本');
 
-  // 同版本缓存刷新期间若目标 put 失败，不得留下新旧模块混合；
-  // 让目标缓存只在第二个键写入时失败，验证事务性回滚。
-  const rollbackHarness = createWorkerHarness(async (request) => {
-    const url = typeof request === 'string' ? request : request.url;
-    return shellResponse(request, 'new');
-  });
-  const rollbackCache = await rollbackHarness.cacheStorage.open(rollbackHarness.cacheVersion);
-  for (const url of rollbackHarness.shell) {
-    await rollbackCache.put(url, networkResponse(`old:${url}`, 'application/octet-stream'));
+  const offline = async () => { throw new TypeError('offline'); };
+  versioned.setFetch(offline);
+  assert.strictEqual(await (await versioned.staticRequest(oldUrl)).text(), 'old:/js/api.js');
+  assert.strictEqual((await versioned.staticRequest(newUrl)).status, 0, '离线时不能按路径返回错误哈希的副本');
+  for (const search of ['?v=short', '?v=AbCdEf123456_-xy&x=1', '?x=AbCdEf123456_-xy']) {
+    assert.strictEqual((await versioned.staticRequest('/js/store.js' + search)).status, 0);
   }
-  const originalPut = rollbackCache.put.bind(rollbackCache);
-  let targetPutCount = 0;
-  rollbackCache.put = async (request, response) => {
-    targetPutCount++;
-    if (targetPutCount === 2) throw new Error('simulated target put failure');
-    return originalPut(request, response);
-  };
-  await assert.rejects(() => rollbackHarness.precache(), /simulated target put failure/);
-  const rollbackNames = await rollbackHarness.cacheStorage.keys();
-  assert.ok(!rollbackNames.includes(`${rollbackHarness.cacheVersion}-staging`),
-    '同版本预缓存失败也必须清理临时缓存');
-  if (rollbackNames.includes(rollbackHarness.cacheVersion)) {
-    const restored = await rollbackHarness.cacheStorage.open(rollbackHarness.cacheVersion);
-    for (const url of rollbackHarness.shell) {
-      assert.strictEqual(await (await restored.match(url)).text(), `old:${url}`,
-        `同版本失败后应恢复旧缓存：${url}`);
+
+  // 滚动发布：入口互相不一致，或带有正确 MIME 的旧 JS、未直接写进入口的旧 CSS。
+  for (const stalePath of ['/', '/js/api.js', '/css/offline.css']) {
+    versioned.setFetch((request) => shellResponse(request, request === stalePath ? 'old' : 'new'));
+    await assert.rejects(() => versioned.precache(), /版本不一致/);
+    assert.strictEqual(await versioned.activeCache(), oldSlot);
+  }
+  versioned.setFetch((request) => {
+    const response = shellResponse(request, 'new');
+    if (request === '/js/api.js') response.headers.set('Cache-Control', 'no-cache, NO-STORE');
+    return response;
+  });
+  await assert.rejects(() => versioned.precache(), /无法预缓存/);
+  await versioned.navigate('/');
+  assert.strictEqual(await versioned.activeCache(), oldSlot, '导航触发的后台更新失败不能破坏旧快照');
+
+  // 模拟非活动槽写入中断，以及整套写完后提交指针时失败。活动槽都不应有任何改变。
+  versioned.setFetch((request) => shellResponse(request, 'new'));
+  const open = versioned.cacheStorage.open.bind(versioned.cacheStorage);
+  versioned.cacheStorage.open = async (name) => {
+    const slot = await open(name);
+    if (name === versioned.cacheVersion) {
+      const put = slot.put.bind(slot);
+      slot.put = async (key, response) => {
+        if (key === '/js/api.js') throw new Error('interrupted write');
+        return put(key, response);
+      };
     }
-  }
+    return slot;
+  };
+  await assert.rejects(() => versioned.precache(), /interrupted write/);
+  versioned.cacheStorage.open = open;
+  assert.strictEqual(await versioned.activeCache(), oldSlot);
+  const control = await open(versioned.cacheVersion + '-control');
+  control.putError = new Error('commit failed');
+  await assert.rejects(() => versioned.precache(), /commit failed/);
+  control.putError = null;
+  assert.strictEqual(await versioned.activeCache(), oldSlot);
+  versioned.setFetch(offline);
+  assert.strictEqual(await (await versioned.navigate('/')).text(), oldHtml);
+  assert.strictEqual(await (await versioned.staticRequest(oldUrl)).text(), 'old:/js/api.js');
+
+  // 发布完成后由正常导航触发整套切换，上一版本的标签页仍可按精确哈希回退。
+  versioned.setFetch((request) => shellResponse(request, 'new'));
+  const newHtml = await (await versioned.navigate('/')).text();
+  assert.notStrictEqual(newHtml, oldHtml);
+  assert.notStrictEqual(await versioned.activeCache(), oldSlot);
+  versioned.setFetch(offline);
+  await open('jmw-shell-v39');
+  await open('unrelated');
+  await versioned.lifecycle('activate');
+  assert.strictEqual(await (await versioned.navigate('/')).text(), newHtml);
+  assert.strictEqual(await (await versioned.staticRequest(newUrl)).text(), 'new:/js/api.js');
+  assert.strictEqual(await (await versioned.staticRequest(oldUrl)).text(), 'old:/js/api.js');
+  assert.strictEqual(await (await versioned.staticRequest('/js/api.js')).text(), 'new:/js/api.js');
+  await versioned.lifecycle('message', { type: 'CLEAR_SHELL_CACHE' });
+  assert.deepStrictEqual(await versioned.cacheStorage.keys(), ['unrelated']);
+
+  // 实际服务端改写入口 + 仓库内静态文件：不启动服务，验证哈希编码和清单范围严格对齐。
+  const indexPath = path.join(PUBLIC, 'index.html');
+  const assets = createStaticAssets({ publicDir: PUBLIC });
+  const indexEntry = await assets.loadIndex(indexPath, fs.statSync(indexPath));
+  const real = createWorkerHarness((url) => {
+    if (url === '/' || url === '/index.html') return networkResponse(indexEntry.body, 'text/html', url);
+    const mime = shellResponse(url).headers.get('content-type');
+    return networkResponse(fs.readFileSync(path.join(PUBLIC, url)), mime, url);
+  });
+  await real.lifecycle('install');
+  real.setFetch(offline);
+  const cachedIndex = await (await real.navigate('/')).text();
+  assert.strictEqual(cachedIndex, indexEntry.body.toString('utf8'));
+  const appUrl = JSON.parse(/<script type="importmap">(.+?)<\/script>/.exec(cachedIndex)[1]).imports['/js/app.js'];
+  assert.strictEqual(await (await real.staticRequest(appUrl)).text(), fs.readFileSync(path.join(PUBLIC, 'js/app.js'), 'utf8'));
 
   console.log(`service worker shell/navigation all pass (${harness.shell.length} cached assets)`);
 })().catch((error) => {
