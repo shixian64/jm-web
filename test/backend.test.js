@@ -1121,6 +1121,50 @@ class MockServerResponse extends EventEmitter {
       assert.strictEqual(chapterAuthCalls.length, callsBeforeCacheHit);
       assert.strictEqual(loginJar.apiHost, authHosts[1]);
 
+      // 若持有 AVS 的唯一登录线路发生 502/超时，认证 GET 绝不能向无 AVS 的备用线路裸发请求，
+      // 更不能被备用线路的匿名 401 误触发 clearUpstreamAuth 抹掉原本有效的登录态。
+      authCalls.length = 0;
+      global.fetch = async (url, opts = {}) => {
+        const target = new URL(String(url));
+        authCalls.push({ target, opts });
+        if (target.pathname === '/favorite' && target.origin === authHosts[1]) {
+          return new Response('bad gateway', { status: 502 });
+        }
+        return new Response('', { status: 401 });
+      };
+      response = await originalFetch(`http://127.0.0.1:${port}/api/favorites`, {
+        headers: { Cookie: loginSidCookie },
+      });
+      assert.strictEqual(response.status, 502, '唯一认证线路 502 应返回网关错误而非假 401');
+      await response.arrayBuffer();
+      assert.deepStrictEqual(
+        authCalls.filter((x) => x.target.pathname === '/favorite').map((x) => x.target.origin),
+        [authHosts[1]],
+        '不得向无 AVS 的备用域名裸发认证请求',
+      );
+      assert.strictEqual(loginJar.user.username, 'fallback-user', '网关瞬时故障不得抹除本地登录用户');
+      assert.strictEqual(loginJar.cookiesByOrigin[authHosts[1]].AVS, 'avs-from-login', '有效 AVS 必须保留');
+
+      // 匿名访客请求即使收到上游 Set-Cookie: AVS=guest... 也不得持久化污染会话层级与健康度选线。
+      const guestPollutedAnon = sessions.createJar();
+      global.fetch = async (_url, opts) => {
+        const resp = encryptedResponse(opts.headers.token, { id: '7199', name: '匿名测试', series: [] });
+        Object.defineProperty(resp.headers, 'getSetCookie', {
+          configurable: true,
+          value: () => ['AVS=guest-php-session; Path=/', 'ipcountry=US; Path=/'],
+        });
+        return resp;
+      };
+      response = await originalFetch(`http://127.0.0.1:${port}/api/album?id=7199`, {
+        headers: { Cookie: `jmw_sid=${guestPollutedAnon.sid}` },
+      });
+      assert.strictEqual(response.status, 200);
+      await response.arrayBuffer();
+      assert.deepStrictEqual(guestPollutedAnon.cookiesByOrigin, {}, '未登录会话不得保存上游匿名 Set-Cookie');
+      assert.strictEqual(sessions.hasUpstreamAuth(guestPollutedAnon), false);
+      assert.strictEqual(sessions.isEmptyJarData(guestPollutedAnon), true);
+      assert.strictEqual(sessions.sessionTier(guestPollutedAnon), 2);
+
       // 若首选 origin 的 AVS 已失效，GET 收藏允许在另一个已有 AVS 的
       // 受信 origin 重试；两条都失效时清除本地登录态并返回可操作提示。
       loginJar.cookiesByOrigin[authHosts[0]] = { AVS: 'avs-other-origin' };
@@ -1597,6 +1641,12 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
         headers: remoteHeaders,
       });
       assert.strictEqual(protectedResponse.status, 401);
+      // 未通过访问门禁前，不存在的路由与非法方法也统一返回 401，防止公网扫描枚举 API 路由表。
+      const probeEnvResp = await originalFetch(`${protectedBase}/api/.env`, { headers: remoteHeaders });
+      assert.strictEqual(probeEnvResp.status, 401);
+      assert.strictEqual((await probeEnvResp.json()).needAuth, true);
+      const probeMethodResp = await originalFetch(`${protectedBase}/api/config`, { method: 'DELETE', headers: remoteHeaders });
+      assert.strictEqual(probeMethodResp.status, 401);
       protectedResponse = await originalFetch(`${protectedBase}/api/doh`, {
         method: 'POST',
         headers: { ...remoteHeaders, 'Content-Type': 'application/json' },
@@ -2206,6 +2256,112 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     sessions.releaseJar(activeJar);
     sessions.destroyJar(activeJar.sid);
     assert.ok(sessionFileCount() <= 2000, `session files: ${sessionFileCount()}`);
+
+    // proxyImage (?u=) 单节点返回 HTML 挑战页（415 mime）或 302 HTTP 降级重定向（400 security）时，
+    // 应继续尝试备用图片镜像且不提前锁死负缓存；连续达到阈值才进入负缓存。
+    clearImageFailureCache();
+    clearImageHostHealth();
+    clearImageCache();
+    const failoverImgHosts = settings.imageHosts().slice(0, 3);
+    assert.ok(failoverImgHosts.length >= 2);
+    const originalLookupForImgReg = features.dohLookup;
+    features.dohLookup = publicDns;
+    try {
+      const mimeTargetUrl = `${failoverImgHosts[0]}/media/photos/8801/00001.webp`;
+      let mimeAttempts = 0;
+      global.fetch = async (input) => {
+        mimeAttempts++;
+        const u = new URL(String(input));
+        if (u.origin === failoverImgHosts[0]) {
+          return new Response('<html>waf challenge</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+        }
+        return new Response('webp-from-mirror', { status: 200, headers: { 'Content-Type': 'image/webp' } });
+      };
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const regPort = server.address().port;
+      let regResp = await originalFetch(`http://127.0.0.1:${regPort}/api/img?u=${encodeURIComponent(mimeTargetUrl)}`);
+      assert.strictEqual(regResp.status, 200, '单节点 HTML 错误页应换线成功');
+      assert.strictEqual(await regResp.text(), 'webp-from-mirror');
+      assert.strictEqual(mimeAttempts, 2);
+      assert.strictEqual(getImageFailure(imageFailureKey(mimeTargetUrl, '')), null);
+
+      const downgradeUrl = `${failoverImgHosts[0]}/media/photos/8801/00002.webp`;
+      global.fetch = async (input) => {
+        const u = new URL(String(input));
+        if (u.origin === failoverImgHosts[0]) {
+          return new Response('', { status: 302, headers: { Location: 'http://insecure.example/00002.webp' } });
+        }
+        return new Response('webp-after-downgrade-redirect', { status: 200, headers: { 'Content-Type': 'image/webp' } });
+      };
+      regResp = await originalFetch(`http://127.0.0.1:${regPort}/api/img?u=${encodeURIComponent(downgradeUrl)}`);
+      assert.strictEqual(regResp.status, 200, '单节点 302 HTTP 降级重定向应换线成功');
+      assert.strictEqual(await regResp.text(), 'webp-after-downgrade-redirect');
+      assert.strictEqual(getImageFailure(imageFailureKey(downgradeUrl, '')), null);
+
+      // 封面在途 single-flight 应在申请图片并发槽位之前合并：即便该 IP 并发槽位已满，相同封面仍直接复用在途回源。
+      clearImageCache();
+      let releaseFlightCover;
+      const flightCoverGate = new Promise((resolve) => { releaseFlightCover = resolve; });
+      let flightUpstreamCount = 0;
+      global.fetch = async () => {
+        flightUpstreamCount++;
+        await flightCoverGate;
+        return new Response('coalesced-before-slot', { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+      };
+      const flightCoverUrl = `http://127.0.0.1:${regPort}/api/img?path=${encodeURIComponent('/media/albums/pre-slot-flight.jpg')}`;
+      const flightFirst = originalFetch(flightCoverUrl);
+      for (let i = 0; i < 20 && flightUpstreamCount < 1; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // 占满 127.0.0.1 剩余的全部单客户端槽位
+      const extraSlots = [];
+      while (true) {
+        const slot = acquireImageRequestSlot('127.0.0.1');
+        if (!slot) break;
+        extraSlots.push(slot);
+      }
+      const flightSecond = originalFetch(flightCoverUrl);
+      releaseFlightCover();
+      const [flightRes1, flightRes2] = await Promise.all([flightFirst, flightSecond]);
+      extraSlots.forEach((release) => release());
+      assert.strictEqual(flightRes1.status, 200);
+      assert.strictEqual(flightRes2.status, 200);
+      assert.strictEqual(flightRes2.headers.get('x-jmw-image-cache'), 'HIT');
+      assert.strictEqual(await flightRes1.text(), 'coalesced-before-slot');
+      assert.strictEqual(await flightRes2.text(), 'coalesced-before-slot');
+      assert.strictEqual(flightUpstreamCount, 1);
+
+      // 流中途异常（status=200 但带 error_type）必须被 shouldLogImageRequest 记录且不得计入 ok。
+      assert.strictEqual(shouldLogImageRequest({ status: 200, error_type: 'timeout', retry_count: 0, duration_ms: 20 }), true);
+    } finally {
+      await closeServer();
+      global.fetch = originalFetch;
+      features.dohLookup = originalLookupForImgReg;
+      clearImageFailureCache();
+      clearImageHostHealth();
+      clearImageCache();
+    }
+
+    // 历史遗留的无 user 匿名会话文件在启动脱敏扫描时应剥离上游匿名 AVS/ipm5 Cookie 并保留原 mtime。
+    const anonCleanDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jmw-anon-cookie-clean-'));
+    try {
+      const anonSid = 'c'.repeat(32);
+      const anonFile = path.join(anonCleanDir, `${anonSid}.json`);
+      const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+      fs.writeFileSync(anonFile, JSON.stringify({
+        cookiesByOrigin: { 'https://www.cdngwc.net': { AVS: 'anon-sess', ipm5: '1' } },
+        user: null, apiHost: '', favoriteFolders: [], favoriteFolderMap: {}, hiddenHistory: [],
+      }), { mode: 0o600 });
+      fs.utimesSync(anonFile, tenDaysAgo, tenDaysAgo);
+      const anonMig = sessions.migrateSessionFiles(anonCleanDir);
+      assert.strictEqual(anonMig.migrated, 1);
+      const cleanedAnon = JSON.parse(fs.readFileSync(anonFile, 'utf8'));
+      assert.deepStrictEqual(cleanedAnon.cookiesByOrigin, {});
+      assert.strictEqual(sessions.isEmptyJarData(cleanedAnon), true);
+      assert.ok(Math.abs(fs.statSync(anonFile).mtimeMs - tenDaysAgo.getTime()) < 5);
+    } finally {
+      fs.rmSync(anonCleanDir, { recursive: true, force: true });
+    }
 
     // 空会话分层判定：本地收藏夹、隐藏历史或首选线路必须视作非空用户数据，不得被当作空壳会话优先淘汰。
     assert.strictEqual(sessions.isEmptyJarData({}), true);
