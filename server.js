@@ -544,21 +544,33 @@ const CONTENT_ACTIVITY_ROUTES = new Set([
 ]);
 let lastApiActivityAt = 0;
 let feedWarmTimer = null;
+let feedWarmRunning = null;
 
 function warmPublicFeeds(now = Date.now()) {
   if (!lastApiActivityAt || now - lastApiActivityAt > FEED_WARM_ACTIVE_WINDOW_MS) return [];
+  const pendingFeeds = WARM_FEEDS.filter((feed) => !publicApiStore.isFresh(publicApiKey(feed.route, 'mixed'), now));
+  if (!pendingFeeds.length) return [];
+  if (feedWarmRunning) return [feedWarmRunning];
   const jar = anonymousJar();
-  const started = [];
-  for (const feed of WARM_FEEDS) {
-    // 与路由使用相同的缓存键（默认数据源 mixed），前台请求直接命中。
-    const key = publicApiKey(feed.route, 'mixed');
-    if (publicApiStore.isFresh(key, now)) continue;
-    started.push(publicApiStore.load(key, feed.ttlMs, FEED_CACHE_STALE_MS,
-      () => callPublicUpstream(feed.path, {}, { jar })).catch((error) => {
-      console.warn(`[warm] ${feed.route} 预热失败: ${error && error.message}`);
-    }));
-  }
-  return started;
+  // 顺序错峰预热：首项先完成 DoH 解析与保活建连供后续项复用；若整轮候选均失败则本轮提前中止，
+  // 避免同一时刻三并发请求撞上网络抖动把主线路退避时长连翻 3 倍。
+  const task = (async () => {
+    for (const feed of pendingFeeds) {
+      const key = publicApiKey(feed.route, 'mixed');
+      if (publicApiStore.isFresh(key)) continue;
+      try {
+        await publicApiStore.load(key, feed.ttlMs, FEED_CACHE_STALE_MS,
+          () => callPublicUpstream(feed.path, {}, { jar }));
+      } catch (error) {
+        console.warn(`[warm] ${feed.route} 预热失败: ${error && error.message}`);
+        break;
+      }
+    }
+  })().finally(() => {
+    if (feedWarmRunning === task) feedWarmRunning = null;
+  });
+  feedWarmRunning = task;
+  return [task];
 }
 
 /** 点赞/收藏/登录态变化后清除该会话的详情缓存；aid 为空时清除该会话全部详情。 */
@@ -712,22 +724,26 @@ function safeEqual(a, b) {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
-/** 简单固定窗口限流（内存实现，重启清零） */
+/** 简单固定窗口限流（内存实现，重启清零；门禁口令验证使用独立桶池，防止公网扫描挤占业务限流桶） */
 const rateBuckets = new Map();
-function rateLimit(key, limit, windowMs) {
+const authRateBuckets = new Map();
+function rateLimitIn(buckets, key, limit, windowMs) {
   const now = Date.now();
-  let b = rateBuckets.get(key);
+  let b = buckets.get(key);
   if (!b || now > b.resetAt) {
-    if (!b && rateBuckets.size >= 5000) {
-      for (const [k, value] of rateBuckets) if (now > value.resetAt) rateBuckets.delete(k);
+    if (!b && buckets.size >= 5000) {
+      for (const [k, value] of buckets) if (now > value.resetAt) buckets.delete(k);
       // 全是活跃桶时拒绝新的唯一 key，避免攻击者用伪造/大量来源撑爆内存。
-      if (rateBuckets.size >= 5000) return false;
+      if (buckets.size >= 5000) return false;
     }
     b = { count: 0, resetAt: now + windowMs };
-    rateBuckets.set(key, b);
+    buckets.set(key, b);
   }
   b.count++;
   return b.count <= limit;
+}
+function rateLimit(key, limit, windowMs) {
+  return rateLimitIn(rateBuckets, key, limit, windowMs);
 }
 
 // 可信代理解析与同源校验独立在 lib/origin-guard.js，便于用假请求矩阵
@@ -1793,12 +1809,13 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
   const failureKey = imageFailureKey(urlStr, '');
   const deadline = Date.now() + IMAGE_PATH_TOTAL_TIMEOUT;
   let attempts = 0;
+  let definitiveFailures = 0;
   let lastError = null;
   let lastStatus = 502;
   try {
     for (const target of imageUrlCandidates(urlStr)) {
       if ((clientSignal && clientSignal.aborted) || res.destroyed) return;
-      if (attempts >= MAX_IMAGE_HOST_ATTEMPTS) break;
+      if (attempts >= MAX_IMAGE_HOST_ATTEMPTS || definitiveFailures >= IMAGE_DEFINITIVE_FAILURE_LIMIT) break;
       const host = target.origin;
       if (!reserveImageHost(host)) continue;
       const remaining = deadline - Date.now();
@@ -1850,7 +1867,7 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         if ((clientSignal && clientSignal.aborted) || isClientDisconnectError(error) || res.destroyed) return;
         lastError = error;
         lastStatus = imageErrorStatus(error);
-        noteImageFailure(res, error);
+        const failureType = noteImageFailure(res, error);
         if (res.headersSent) {
           if (trace) trace.server_aborted = true;
           if (isTransientImageFailure(error)) markImageHostFailed(host, error);
@@ -1859,6 +1876,13 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         }
         if (isTransientImageFailure(error)) {
           markImageHostFailed(host, error);
+          continue;
+        }
+        // 单一 CDN 边缘节点偶发返回 HTTP 200 HTML 挑战页（415 mime）或异常 30x 降级重定向
+        // （初始 URL 已在入参处通过白名单校验，此处 security/redirect 均来自上游重定向跳）：
+        // 不将该节点标为健康，继续尝试备用图片域名；达到一致拒绝阈值后才写入短期负缓存。
+        if (failureType === 'mime' || failureType === 'redirect' || failureType === 'security') {
+          definitiveFailures++;
           continue;
         }
         markImageHostHealthy(host);
@@ -1873,8 +1897,12 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
     }
     if ((clientSignal && clientSignal.aborted) || res.destroyed) return;
     if (!attempts && trace) trace.error_type = 'circuit_open';
+    const finalMessage = publicErrorMessage(lastError, '图片获取失败');
+    if (attempts > 0 && definitiveFailures >= Math.min(IMAGE_DEFINITIVE_FAILURE_LIMIT, attempts)) {
+      rememberImageFailure(failureKey, lastStatus, finalMessage, trace?.error_type, Date.now(), trace?.upstream_host);
+    }
     if (!res.headersSent) sendJson(res, lastStatus, {
-      error: publicErrorMessage(lastError, '图片获取失败'),
+      error: finalMessage,
     });
   } catch (error) {
     if ((clientSignal && clientSignal.aborted) || isClientDisconnectError(error) || res.destroyed) return;
@@ -1991,7 +2019,10 @@ async function proxyImagePath(res, p, clientSignal) {
         // 不污染域名健康状态，避免误伤其他正常资源。
         if (isTransientImageFailure(e)) markImageHostFailed(host, e);
         else {
-          markImageHostHealthy(host);
+          const failureType = trace?.error_type;
+          if (failureType !== 'mime' && failureType !== 'redirect' && failureType !== 'security') {
+            markImageHostHealthy(host);
+          }
           definitiveFailures++;
         }
         /* 尝试下一个域名 */
@@ -2112,11 +2143,13 @@ async function api(req, res, u, requestSignal) {
   const call = async (opts = {}) => {
     const { onSuccess, rememberHost = false, ...rest } = opts;
     const retained = !stateless && sessions.retainJar(jar);
+    // 未登录访客不把持久 jar 暴露给上游 Set-Cookie，避免匿名 AVS/ipm5 污染会话状态与健康度选线。
+    const requestJar = jar.user ? jar : { cookiesByOrigin: {}, user: null, apiHost: jar.apiHost };
     try {
       return await upstreamRequest({
         hosts: settings.apiHostsForSource(dataSource, jar.apiHost),
         cookieHosts: settings.allDataSourceHosts(),
-        jar,
+        jar: requestJar,
         dnsLookup: features.dohLookup,
         fetchImpl: features.outboundFetch,
         signal: requestSignal,
@@ -2167,7 +2200,8 @@ async function api(req, res, u, requestSignal) {
         ...opts,
       });
     } catch (error) {
-      if (error && error.authFailure && expectedUser && jar.user === expectedUser) {
+      if (error && error.authFailure && expectedUser && jar.user === expectedUser
+          && (!error.authOrigin || originHasCookie(jar, error.authOrigin, 'AVS'))) {
         sessions.clearUpstreamAuth(jar);
         error.code = 401;
         error.expose = true;
@@ -2230,7 +2264,7 @@ async function api(req, res, u, requestSignal) {
 
     /* ---- 访问口令 ---- */
     case '/auth': {
-      if (!rateLimit(`auth:${clientIp(req)}`, 10, 5 * 60 * 1000)) {
+      if (!rateLimitIn(authRateBuckets, `auth:${clientIp(req)}`, 10, 5 * 60 * 1000)) {
         return sendJson(res, 429, { error: '尝试次数过多，请 5 分钟后再试' });
       }
       const body = await readJsonBody(req);
@@ -2747,6 +2781,7 @@ async function api(req, res, u, requestSignal) {
         sendCachedImage(res, cached, abs ? 30 : 1);
         return;
       }
+      if (await serveImageCacheFlight(res, cacheKey, abs ? 30 : 1, requestSignal)) return;
       const trace = imageTrace(res);
       const knownFailure = getImageFailure(imageFailureKey(abs, upath));
       if (knownFailure) {
@@ -3081,20 +3116,20 @@ function newImageStats(now = Date.now()) {
 let imageStats = newImageStats();
 
 function shouldLogImageRequest(meta) {
-  return meta.status >= 400 || meta.retry_count > 0 || meta.duration_ms >= IMAGE_SLOW_LOG_MS;
+  return meta.status >= 400 || Boolean(meta.error_type) || meta.retry_count > 0 || meta.duration_ms >= IMAGE_SLOW_LOG_MS;
 }
 
 function recordImageStats(meta) {
   const stats = imageStats;
   stats.requests++;
-  if (meta.status >= 200 && meta.status < 400) stats.ok++;
+  if (meta.status >= 200 && meta.status < 400 && !meta.error_type) stats.ok++;
   if (meta.cache_hit) stats.cacheHits++;
   if (meta.negative_cache) stats.negativeHits++;
   if (meta.retry_count > 0) stats.retried++;
   if (meta.duration_ms >= IMAGE_SLOW_LOG_MS) stats.slow++;
   stats.bytes += meta.bytes;
   if (meta.error_type) stats.errors[meta.error_type] = (stats.errors[meta.error_type] || 0) + 1;
-  if (meta.status === 200 && !meta.cache_hit && stats.upstreamDurations.length < IMAGE_STATS_SAMPLE_LIMIT) {
+  if (meta.status === 200 && !meta.error_type && !meta.cache_hit && stats.upstreamDurations.length < IMAGE_STATS_SAMPLE_LIMIT) {
     stats.upstreamDurations.push(meta.duration_ms);
   }
 }
@@ -3157,7 +3192,8 @@ const server = http.createServer(async (req, res) => {
       recordImageStats(meta);
       if (!shouldLogImageRequest(meta)) return;
       const message = `${req.method} /api/img -> ${meta.status} (${meta.duration_ms}ms)`;
-      const level = meta.status >= 500 || meta.status === 499 ? 'error' : meta.status >= 400 ? 'warn' : 'info';
+      const level = meta.status >= 500 || meta.status === 499 || (meta.status < 400 && meta.error_type)
+        ? 'error' : meta.status >= 400 ? 'warn' : 'info';
       console.log(`[image] ${JSON.stringify(meta)}`);
       features.addLog(level, message, meta);
     };
@@ -3206,6 +3242,10 @@ const server = http.createServer(async (req, res) => {
     const clientAbort = bindClientAbort(res);
     try {
       const route = u.pathname.replace(/^\/api/, '');
+      if (ACCESS_PASSWORD && u.pathname !== '/api/auth' && !checkAccess(req)) {
+        if (req.method !== 'GET' && req.method !== 'HEAD' && typeof req.resume === 'function') req.resume();
+        return sendJson(res, 401, { error: '需要访问口令', needAuth: true });
+      }
       const allowed = Object.prototype.hasOwnProperty.call(API_METHODS, route) ? API_METHODS[route] : null;
       if (!allowed) return sendJson(res, 404, { error: '接口不存在：' + route });
       if (!allowed.includes(req.method)) {
@@ -3223,9 +3263,6 @@ const server = http.createServer(async (req, res) => {
         if (!sameOrigin.ok) {
           return sendJson(res, 403, { error: '跨站请求已被拒绝' });
         }
-      }
-      if (ACCESS_PASSWORD && u.pathname !== '/api/auth' && !checkAccess(req)) {
-        return sendJson(res, 401, { error: '需要访问口令', needAuth: true });
       }
       const operationalRoute = route === '/logs' || (route === '/doh' && req.method !== 'GET') || route === '/doh/test';
       const suppliedOps = req.headers['x-jmw-ops'] !== undefined;
