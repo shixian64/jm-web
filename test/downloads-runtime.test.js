@@ -158,6 +158,22 @@ function queuedTask(id = 'restored') {
     assert.match(tasks.get(task.id).error, /存储空间不足/);
     imageHook = null;
   }
+  if (!only || only === 'blob') {
+    tasks.clear(); albums.clear(); chapters.clear(); images.clear();
+    const manager = new DownloadManager();
+    await manager.ready;
+    let writes = 0;
+    imageHook = async () => {
+      writes++;
+      throw Object.assign(new Error('此窗口无法保存离线图片'), { name: 'OfflineBlobStorageError' });
+    };
+    const task = await manager.enqueueAlbum('42', { album: queuedTask().request.album, cacheCover: false, concurrency: 1 });
+    await until(() => tasks.get(task.id)?.status === 'failed', '当前环境无法保存图片应终止整个任务');
+    await until(() => manager.runs.size === 0, '存储失败也要等 worker 退出');
+    assert.equal(writes, 1, '存储不支持 Blob 时不能逐页重复失败');
+    assert.match(tasks.get(task.id).message, /无法保存离线图片/);
+    imageHook = null;
+  }
   if (!only || only === 'fallback') {
     tasks.clear(); albums.clear(); chapters.clear(); images.clear();
     hasLocks = false;

@@ -956,7 +956,7 @@ export class DownloadManager extends EventTarget {
           continue;
         }
 
-        const chapterJson = await fetchJson(`/chapter?id=${encodeURIComponent(chapter.id)}&shunt=${encodeURIComponent(task.request.shunt)}`, signal);
+        const chapterJson = await fetchJson(`/chapter?id=${encodeURIComponent(chapter.id)}&shunt=${encodeURIComponent(task.request.shunt)}&usage=download`, signal);
         const payload = chapterJson.data || chapterJson;
         const images = Array.isArray(payload.images) ? payload.images : [];
         if (!images.length) throw new Error(`章节“${chapter.name}”没有图片`);
@@ -1064,6 +1064,7 @@ export class DownloadManager extends EventTarget {
               await this.#persistProgress(task);
             } catch (error) {
               if (isAbort(error) || signal.aborted) throw abortError();
+              if (error?.name === 'OfflineBlobStorageError') throw error;
               const quota = error && (error.name === 'QuotaExceededError' || /quota|空间/i.test(error.message || ''));
               if (quota) throw new Error('浏览器存储空间不足，请删除部分离线漫画后重试');
               task.progress.failed++;
@@ -1141,7 +1142,8 @@ export class DownloadManager extends EventTarget {
         await this.#persistProgress(task, 'pause');
       } else {
         task.status = 'failed';
-        task.error = error.message || '下载失败';
+        task.error = error.name === 'QuotaExceededError'
+          ? '浏览器存储空间不足，请删除部分离线漫画后重试' : error.message || '下载失败';
         task.message = task.error;
         delete task.ownerId;
         await this.#persistProgress(task, 'error');

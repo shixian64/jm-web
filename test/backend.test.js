@@ -900,6 +900,12 @@ class MockServerResponse extends EventEmitter {
     });
     assert.strictEqual(response.status, 413);
     assert.match((await response.json()).error, /请求体过大/);
+    const incompleteOverLimit = await rawRequest(port, [
+      'POST /api/auth HTTP/1.1', 'Host: localhost', 'Content-Type: application/json',
+      'X-Forwarded-For: 203.0.113.13', 'Content-Length: 1048577', '', '',
+    ].join('\r\n'));
+    assert.match(incompleteOverLimit, /^HTTP\/1\.1 413 /, '已超限的慢发送不得等待整个读超时');
+    assert.match(incompleteOverLimit, /Connection: close/i);
 
     // 本地收藏夹支持增、改、移动、筛选和删除，并能跨进程重载保留映射。
     const postJson = (route, body) => originalFetch(`http://127.0.0.1:${port}/api/${route}`, {
@@ -1402,6 +1408,50 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     response = await originalFetch(chapterUrl('7104'));
     assert.strictEqual((await response.json()).data.jmid, '7104');
     assert.strictEqual(chapterCalls, callsBeforePrefetch + 1, '预取后正式打开必须命中同一缓存');
+    const beforeMinimal = chapterCalls;
+    features.clearLogs();
+    response = await originalFetch(chapterUrl('7105', '&prefetch=1&minimal=1'));
+    assert.deepStrictEqual(await response.json(), { code: 200 }, '轻量预热不回传正文、图片列表或阅读凭证');
+    response = await originalFetch(chapterUrl('7105', '&minimal=1&usage=reader'));
+    const fullChapter = await response.json();
+    assert.strictEqual(fullChapter.data.jmid, '7105', '正式打开不能被 minimal 参数截断');
+    assert.deepStrictEqual(Object.keys(fullChapter.translation), ['available']);
+    assert.strictEqual(typeof fullChapter.translation.available, 'boolean');
+    assert.strictEqual(chapterCalls, beforeMinimal + 1);
+    response = await originalFetch(chapterUrl('7105', '&usage=NOT_FOR_LOGS'));
+    await response.arrayBuffer();
+    const chapterLog = () => features.getLogs(20).map(item => item.message)
+      .filter(message => message.startsWith('GET /api/chapter -> '));
+    assert.strictEqual(chapterLog().length, 3);
+    assert.ok(chapterLog().some(message => message.endsWith('cache=miss usage=prefetch')));
+    assert.ok(chapterLog().some(message => message.endsWith('cache=hit usage=reader')));
+    assert.ok(chapterLog().some(message => message.endsWith('cache=hit usage=other')));
+    assert.ok(!chapterLog().some(message => /7105|NOT_FOR_LOGS|\?/.test(message)), '不可记录任意 query、章节号或缓存键');
+
+    // 离开详情页撤销的是预热消费者，不能误取消稍后正式打开所需的同一回源。
+    const chapterFetch = global.fetch;
+    const leaveDetail = new AbortController();
+    let releaseChapter;
+    const holdChapter = new Promise(resolve => { releaseChapter = resolve; });
+    global.fetch = async (...args) => {
+      leaveDetail.abort();
+      await holdChapter;
+      return chapterFetch(...args);
+    };
+    try {
+      await assert.rejects(originalFetch(chapterUrl('7106', '&prefetch=1'), { signal: leaveDetail.signal }),
+        error => error.name === 'AbortError');
+      for (let i = 0; i < 100 && chapterLog().length === 3; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.strictEqual(chapterLog().filter(message => /-> 499 .*cache=miss usage=prefetch/.test(message)).length, 1);
+    } finally {
+      global.fetch = chapterFetch;
+      releaseChapter();
+    }
+    response = await originalFetch(chapterUrl('7106', '&usage=reader'));
+    assert.strictEqual((await response.json()).data.jmid, '7106');
+    assert.strictEqual(chapterCalls, beforeMinimal + 2);
 
     // 端到端：异常 HTTP-200 章节页面不能在解析前固定为成功线路。
     const validChapterFetch = global.fetch;

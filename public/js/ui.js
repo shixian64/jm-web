@@ -496,7 +496,8 @@ export function infiniteList(loader, options = {}) {
     if (obs) obs.disconnect();
     const requestController = new AbortController();
     controller = requestController;
-    const spinner = h('div', { class: 'loading-more' }, h('div', { class: 'spinner-sm' }));
+    const spinner = h('div', { class: 'loading-more', role: 'status', 'aria-label': '正在加载列表' },
+      h('div', { class: 'spinner-sm' }));
     sentinel.replaceChildren(spinner);
     try {
       const next = page + 1;
@@ -507,7 +508,6 @@ export function infiniteList(loader, options = {}) {
       if (destroyed || requestController.signal.aborted || (e && e.name === 'AbortError')) return;
       failed = true;
       grid.querySelectorAll(':scope > .skeleton-card').forEach((node) => node.remove());
-      toast(e.message);
       sentinel.replaceChildren(h('div', { class: 'error-box' },
         h('div', null, e.message),
         h('button', { class: 'btn', onclick: retry }, '重试'),
@@ -528,10 +528,20 @@ export function infiniteList(loader, options = {}) {
   }
 
   function retryObserve() {
-    if (destroyed || finished || failed) return;
+    if (destroyed || loading || finished || failed) return;
     if (obs) obs.disconnect();
+    if (options.canLoadMore?.() === false) {
+      sentinel.replaceChildren();
+      return;
+    }
+    if (typeof IntersectionObserver !== 'function' || options.autoLoad?.() === false) {
+      sentinel.replaceChildren(h('div', { class: 'loading-more' },
+        h('button', { class: 'btn', type: 'button', onclick: loadMore }, '加载下一页')));
+      return;
+    }
+    sentinel.replaceChildren();
     obs = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) loadMore();
+      if (entries.some((e) => e.isIntersecting) && options.autoLoad?.() !== false) loadMore();
     }, { rootMargin: '600px 0px' });
     obs.observe(sentinel);
   }
@@ -548,7 +558,7 @@ export function infiniteList(loader, options = {}) {
   }
 
   function refresh() {
-    if (destroyed) return Promise.resolve();
+    if (destroyed || options.canRefresh?.() === false) return Promise.resolve();
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
       controller?.abort();
@@ -566,9 +576,9 @@ export function infiniteList(loader, options = {}) {
     return refreshPromise;
   }
 
-  async function loadAll(maxPages = 200) {
+  async function loadAll(maxPages = 200, shouldContinue = () => true) {
     let attempts = 0;
-    while (!destroyed && !finished && !failed && attempts < maxPages
+    while (!destroyed && !finished && !failed && attempts < maxPages && shouldContinue()
         && (!options.canLoadMore || options.canLoadMore())) {
       if (loading) await new Promise((resolve) => setTimeout(resolve, 40));
       else { attempts++; await loadMore(); }
@@ -585,7 +595,7 @@ export function infiniteList(loader, options = {}) {
   }
   if (!finished) retryObserve();
   if (!page) queueMicrotask(loadMore);
-  return { root, destroy, loadAll, refresh };
+  return { root, destroy, loadAll, refresh, resume: retryObserve };
 }
 
 /** 简单分页（分类/每周必看） */

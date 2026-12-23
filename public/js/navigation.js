@@ -29,6 +29,18 @@ export function clearRouteTrail() {
   routeTrailIndex = -1;
 }
 
+// history.length 也包含外站和新开页面。只有当前条目与本次会话的轨迹匹配时才后退。
+export function backWithinApp(fallback = '#/', { matchPath = false } = {}) {
+  const current = routeTrail[routeTrailIndex];
+  const marker = history.state?.[NAV_STATE_KEY];
+  const previous = routeTrail[routeTrailIndex - 1];
+  if (routeTrailIndex > 0 && marker?.id === current.id
+      && (!matchPath || previous.key.split('?')[0] === fallback.split('?')[0])
+      && current.key === marker.key && marker.key === hashRouteKey()) {
+    history.back();
+  } else replaceRouteHash(fallback);
+}
+
 export function favoritesReturnTarget() {
   const current = routeTrail[routeTrailIndex];
   const marker = typeof history !== 'undefined' ? history.state?.[NAV_STATE_KEY] : null;

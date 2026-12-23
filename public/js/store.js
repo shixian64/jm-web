@@ -224,7 +224,13 @@ export function isComicBlocked(item, home = false) {
 /* ---- 本地阅读历史 ---- */
 
 export function getLocalHistory() {
-  return readJSON(KEY.history, []);
+  const list = readJSON(KEY.history, []);
+  if (!Array.isArray(list)) return [];
+  // 老版本备份可能使用 AID/chapterId。统一只读视图，避免一条破损记录拖垮整个首页。
+  return list.filter(it => it && typeof it === 'object' && !Array.isArray(it)).map(it => ({
+    ...it, aid: it.aid || it.AID, photoId: it.photoId || it.chapterId,
+    name: typeof it.name === 'string' ? it.name : '',
+  }));
 }
 
 export function recordLocalHistory(entry) {

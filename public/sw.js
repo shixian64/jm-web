@@ -4,7 +4,7 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v40';
+const CACHE_VERSION = 'jmw-shell-v41';
 const ALTERNATE = CACHE_VERSION + '-alternate';
 const CONTROL = CACHE_VERSION + '-control';
 const CACHE_NAMES = [CACHE_VERSION, ALTERNATE, CONTROL];
@@ -78,14 +78,17 @@ function shellFingerprint(html) {
   return /<meta name="jmw-shell" content="([A-Za-z0-9_-]{16})">/.exec(html)?.[1];
 }
 
-async function verifySnapshot(responses) {
+async function verifySnapshot(responses, imports) {
   const entries = new Map(responses);
   const index = await entries.get('/index.html').clone().text();
   const expected = shellFingerprint(index);
   if (!expected || index !== await entries.get('/').clone().text()) throw new Error('无法预缓存：入口版本不一致');
   const assets = responses.filter(([url]) => /\.(?:js|css)$/.test(url));
-  const hashes = await Promise.all(assets.map(async ([url, response]) =>
-    url + '=' + await contentHash(await response.clone().arrayBuffer())));
+  const hashes = await Promise.all(assets.map(async ([url, response]) => {
+    const hash = await contentHash(await response.clone().arrayBuffer());
+    if (imports && imports[url] !== url + '?v=' + hash) throw new Error('无法预缓存：资源版本不一致');
+    return url + '=' + hash;
+  }));
   const actual = await contentHash(new TextEncoder().encode(JSON.stringify(hashes.sort())));
   if (actual !== expected) throw new Error('无法预缓存：静态资源与入口版本不一致');
 }
@@ -101,12 +104,32 @@ function otherName(name) {
 }
 
 async function populateShellCache() {
-  const responses = await Promise.all(SHELL.map(async (url) => {
-    const response = await fetch(url, { cache: 'reload', credentials: 'same-origin' });
+  const load = async (url, versioned = false) => {
+    const response = await fetch(url, {
+      cache: versioned ? 'default' : 'reload', credentials: 'same-origin', priority: 'low',
+    });
     if (noStore(response) || !await isShellResponse(url, response)) throw new Error('无法预缓存 ' + url);
-    return [url, response];
+    return response;
+  };
+  // 公网入口对无版本 JS/CSS 强制 no-store。只接受 SHELL 中同一路径的精确哈希 URL，
+  // 不直接跟随 HTML 提供的路径；已有 immutable HTTP 缓存可复用，写入前仍校验实际字节。
+  const index = await load('/index.html');
+  const html = await index.clone().text();
+  const map = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html);
+  const imports = map ? JSON.parse(map[1]).imports : null;
+  const responses = await Promise.all(SHELL.map(async (path) => {
+    if (path === '/index.html') return [path, index];
+    if (map && /\.(?:js|css)$/.test(path)) {
+      const url = imports?.[path];
+      if (typeof url !== 'string' || !url.startsWith(path + '?v=')
+          || !/^[A-Za-z0-9_-]{16}$/.test(url.slice(path.length + 3))) {
+        throw new Error('无法预缓存：版本表无效 ' + path);
+      }
+      return [path, await load(url, true)];
+    }
+    return [path, await load(path)];
   }));
-  await verifySnapshot(responses);
+  await verifySnapshot(responses, imports);
 
   // Cache Storage 没有原子 rename。只写非活动槽，所有资源落盘后再原子替换一个指针；
   // 即使写入中断或配额不足，读取方也只会看到上一套完整外壳。
@@ -117,12 +140,20 @@ async function populateShellCache() {
     const writes = await Promise.allSettled(responses.map(([url, response]) => staging.put(url, response)));
     const failure = writes.find((result) => result.status === 'rejected');
     if (failure) throw failure.reason;
+    // 有的存储环境 put() 会正常返回，但随后的 keys()/match() 仍为空。
+    // 发布前回读键和入口，不能把无法持久化的空槽设为当前外壳。
+    const saved = new Set((await staging.keys()).map(request => request.url));
+    if (SHELL.some(path => !saved.has(new URL(path, self.location.origin).href))
+        || !await staging.match('/index.html')) throw new Error('离线外壳写入不完整');
     const control = await caches.open(CONTROL);
     await control.put(ACTIVE_KEY, new Response(target));
   } catch (err) {
     await caches.delete(target).catch(() => {});
     throw err;
   }
+  // 提交后的回读也可能失败。此时指针是否已经切换未知，不能再删除任一完整槽。
+  const committed = await (await caches.open(CONTROL)).match(ACTIVE_KEY);
+  if (!committed || await committed.text() !== target) throw new Error('离线外壳版本切换未确认');
 }
 
 self.addEventListener('install', (event) => {

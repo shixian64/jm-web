@@ -14,17 +14,21 @@ const mime = {
   '.webmanifest': 'application/manifest+json',
 };
 
-async function fixtureServer(state) {
+async function fixtureServer(state, {
+  publicDir = path.join(__dirname, '..', 'public'), staticAssets = createStaticAssets,
+  bareCacheControl = 'no-cache, no-store, must-revalidate',
+} = {}) {
   // 按真实服务生成入口、import map 和脚本白名单，让 SW 校验整套静态文件。
-  const publicDir = path.join(__dirname, '..', 'public');
   const fileIndex = path.join(publicDir, 'index.html');
-  const index = await createStaticAssets({ publicDir }).loadIndex(fileIndex, await fs.promises.stat(fileIndex));
+  const index = await staticAssets({ publicDir }).loadIndex(fileIndex, await fs.promises.stat(fileIndex));
+  const { imports } = JSON.parse(/<script type="importmap">(.+?)<\/script>/.exec(index.body.toString())[1]);
   const csp = "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; "
     + "script-src 'self' " + index.inlineScriptHashes.join(' ');
   return http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const route = url.pathname === '/' ? '/index.html' : url.pathname;
     if (route.startsWith('/api/')) {
+      if (state.handleApi?.(url, res)) return;
       const gated = state.blocked && ['/api/me', '/api/home'].includes(route);
       let response = { data: { content: [] } };
       if (gated) response = { needAuth: true, error: '测试门禁' };
@@ -45,9 +49,13 @@ async function fixtureServer(state) {
       res.writeHead(404);
       return res.end();
     }
+    const versioned = /\.(?:js|css)$/.test(route);
+    // 复现公网规则：无版本模块强制 no-store，旧的预缓存方式会安装失败。
+    const cacheControl = !versioned ? 'no-cache' : !url.searchParams.has('v') ? bareCacheControl
+      : imports[route] === route + url.search ? 'public, max-age=31536000, immutable' : 'no-store';
     res.writeHead(200, {
-      'Content-Type': type, 'Cache-Control': 'no-cache',
-      'Content-Security-Policy': csp,
+      'Content-Type': type, 'Cache-Control': cacheControl,
+      'Content-Security-Policy': csp, 'Vary': 'Accept-Encoding',
     });
     res.end(route === '/index.html' ? index.body : fs.readFileSync(file));
   });
@@ -112,6 +120,9 @@ async function run(chromium) {
     // 调整空搜索页和已有结果的排除标签，均不改写未提交的关键词、选区。
     for (const hash of ['#/search', '#/search?q=done&o=mr']) {
       await open(hash);
+      // WebKit 的同文档 goto 可能先于 hashchange 完成；不能把草稿填在上一个路由的输入框里。
+      await page.waitForFunction(({ selector, q }) => document.querySelector(selector)?.value === q,
+        { selector: inputSelector, q: hash.includes('?') ? 'done' : '' });
       const input = select(inputSelector);
       await input.fill('draft query');
       await input.evaluate(i => i.setSelectionRange(1, 4));
@@ -122,6 +133,7 @@ async function run(chromium) {
     assert.equal(new URLSearchParams(page.url().split('?')[1]).get('q'), 'done');
 
     await open('#/search');
+    await page.waitForFunction(selector => document.querySelector(selector)?.value === '', inputSelector);
     await select(inputSelector).fill('901');
     await select('.search-form button[type=submit]').click();
     await page.waitForURL(origin + '/#/album/901');
@@ -232,6 +244,8 @@ async function run(chromium) {
 }
 
 module.exports = run;
+module.exports.fixtureServer = fixtureServer;
+module.exports.seedLibrary = seedLibrary;
 if (require.main === module) {
   run(require('playwright').chromium).catch(error => { console.error(error); process.exitCode = 1; });
 }

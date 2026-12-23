@@ -49,6 +49,80 @@ function sectionHeading(title, more, eyebrow = '') {
   return h('div', { class: 'section-title' }, copy, action);
 }
 
+// 一整页只用一组观察器。占位卡沿用真实封面比例、行高和用户指定列数，
+// 使远处的横条即使还没有创建图片和事件监听，也能直接恢复页面滚动位置。
+function homeShelves(cleanups, ctx) {
+  const pending = new Map();
+  const rails = new Map();
+  const key = 'shelves:' + ctx?.entryId;
+  const token = navigationState.token();
+  const offsets = ctx?.restoreScroll ? navigationState.get(key, 600_000)?.value || {} : {};
+  let disposed = false;
+  const mount = (strip) => {
+    const create = pending.get(strip);
+    if (!create || disposed || isInactive(ctx)) return;
+    pending.delete(strip);
+    observer?.unobserve(strip);
+    create();
+  };
+  const observer = typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver((entries) => {
+      for (const entry of entries) if (entry.isIntersecting) mount(entry.target);
+    }, { rootMargin: '480px 0px' }) : null;
+  const resize = typeof ResizeObserver === 'function'
+    ? new ResizeObserver((entries) => {
+      for (const entry of entries) rails.get(entry.target)?.sync();
+    }) : null;
+  cleanups.push(() => {
+    disposed = true;
+    observer?.disconnect();
+    resize?.disconnect();
+    pending.clear();
+    for (const [strip, rail] of rails) {
+      offsets[rail.id] = strip.scrollLeft;
+      strip.removeEventListener('scroll', rail.sync);
+    }
+    if (rails.size) navigationState.save(key, offsets, { token });
+    rails.clear();
+  });
+  return (heading, strip, id, items) => {
+    const move = (direction) => {
+      mount(strip);
+      strip.scrollBy({ left: direction * Math.max(1, strip.clientWidth * .86),
+        behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    };
+    const arrow = (direction, label) => h('button', {
+      class: 'shelf-arrow', type: 'button', 'aria-label': label, disabled: true,
+      onclick: () => move(direction),
+    }, icon(direction < 0 ? 'chevron-left' : 'chevron-right', 17));
+    const prev = arrow(-1, '向前滚动书架');
+    const next = arrow(1, '向后滚动书架');
+    const controls = h('div', { class: 'shelf-controls' }, prev, next);
+    heading.append(controls);
+    const sync = () => {
+      const max = strip.scrollWidth - strip.clientWidth;
+      controls.hidden = max <= 2;
+      prev.disabled = strip.scrollLeft <= 2;
+      next.disabled = strip.scrollLeft >= max - 2;
+    };
+    const fill = () => {
+      if (items) strip.replaceChildren(...items.map(comicCard));
+      rails.set(strip, { id, sync });
+      strip.addEventListener('scroll', sync, { passive: true });
+      if (offsets[id]) strip.scrollLeft = offsets[id];
+      if (resize) resize.observe(strip);
+      else sync();
+    };
+    if (items && observer) {
+      strip.append(h('div', { class: 'comic-card shelf-placeholder', 'aria-hidden': 'true' },
+        h('div', { class: 'cover skeleton-block' }), h('div', { class: 'name' }), h('div', { class: 'card-meta' })));
+      pending.set(strip, fill);
+      observer.observe(strip);
+      heading.addEventListener('focusin', () => mount(strip), { once: true });
+    } else fill();
+  };
+}
+
 export function homeView(root, ctx) {
   const cleanups = [];
   let destroyed = false;
@@ -106,11 +180,12 @@ export function homeView(root, ctx) {
   };
 
   const showLoading = () => {
-    content.replaceChildren();
+    if (content.children.length) return;
     if (globalThis.navigator?.onLine !== false && getLocalHistory().length) {
-      content.append(sectionHeading('继续阅读', null, '最近打开'), buildContinueStrip());
+      content.append(sectionHeading('继续阅读', () => { location.hash = '#/local-history'; }), buildContinueStrip());
     }
-    content.append(h('div', { class: 'grid home-loading-grid', 'aria-label': '正在加载首页内容' }, comicSkeletons()));
+    content.append(h('div', { class: 'home-loading-grid', role: 'status', 'aria-label': '正在加载首页内容' },
+      h('div', { class: 'swiper skeleton-block' }), h('div', { class: 'hscroll' }, comicSkeletons(6))));
   };
 
   async function loadHome() {
@@ -118,7 +193,6 @@ export function homeView(root, ctx) {
     loadController?.abort();
     const controller = new AbortController();
     loadController = controller;
-    clearEffects();
     showLoading();
     try {
       const res = await api.home(controller.signal);
@@ -130,10 +204,18 @@ export function homeView(root, ctx) {
       const blocks = (res.data || [])
         .map((b) => ({ ...b, content: filterComics(b.content || [], homeBlockedTags) }))
         .filter((b) => b.content.length);
-      content.replaceChildren();
-
-      if (getLocalHistory().length) {
-        content.append(sectionHeading('继续阅读', null, '最近打开'), buildContinueStrip());
+      clearEffects();
+      const addShelf = homeShelves(cleanups, ctx);
+      // 保留首屏已经可以点击的续读卡，不重复创建图片请求或打断正在横滑的手势。
+      const continued = content.querySelector('.home-loading-grid') && content.querySelector('.continue-strip');
+      if (continued) content.querySelector('.home-loading-grid').remove();
+      else content.replaceChildren();
+      if (continued || getLocalHistory().length) {
+        const heading = continued ? continued.previousElementSibling
+          : sectionHeading('继续阅读', () => { location.hash = '#/local-history'; });
+        const strip = continued || buildContinueStrip();
+        if (!continued) content.append(heading, strip);
+        addShelf(heading, strip, 'continue');
       }
 
       const firstBlock = blocks[0];
@@ -141,7 +223,7 @@ export function homeView(root, ctx) {
       // 首屏优先展示内容。
       if (firstIsSwiper) {
         content.append(
-          sectionHeading(displayBlockTitle(firstBlock.title, '连载更新'), () => gotoBlockFilter(firstBlock), '精选更新'),
+          sectionHeading(displayBlockTitle(firstBlock.title, '连载更新'), () => gotoBlockFilter(firstBlock)),
           buildSwiper(firstBlock.content, cleanups, firstBlock.title),
         );
       }
@@ -170,17 +252,18 @@ export function homeView(root, ctx) {
             return;
           }
           const strip = h('div', { class: 'hscroll' });
-          recommended.forEach((item) => strip.append(comicCard(item)));
+          const heading = sectionHeading('猜你喜欢', () => {
+            const tag = recommendation.tags?.[0];
+            location.hash = tag ? `#/search?q=${encodeURIComponent('+' + tag)}&o=mr` : '#/favorites';
+          }, recommendation.source === 'network' ? '账号网络推荐' : '基于收藏标签');
           preferenceHost.replaceChildren(...[
-            sectionHeading('猜你喜欢', () => {
-              const tag = recommendation.tags?.[0];
-              location.hash = tag ? `#/search?q=${encodeURIComponent('+' + tag)}&o=mr` : '#/favorites';
-            }, recommendation.source === 'network' ? '账号网络推荐' : '基于收藏标签'),
+            heading,
             recommendation.tags?.length
               ? h('div', { class: 'hint', style: 'margin:-5px 2px 8px' }, `偏好：${recommendation.tags.slice(0, 5).join(' · ')}`)
               : null,
             strip,
           ].filter(Boolean));
+          addShelf(heading, strip, 'preferences', recommended);
         }).catch((error) => {
           if (destroyed || isInactive(ctx) || controller.signal.aborted || isAbort(error) || seq !== loadSeq) return;
           preferenceHost.replaceChildren(h('div', { class: 'hint', style: 'padding:8px 2px' },
@@ -191,13 +274,21 @@ export function homeView(root, ctx) {
       blocks.forEach((block, bi) => {
         const isSwiper = bi === 0 && block.content.length > 2 && block.type !== 'record';
         if (isSwiper) return;
-        content.append(sectionHeading(displayBlockTitle(block.title), () => gotoBlockFilter(block), bi === 0 ? '最新内容' : '为你推荐'));
+        const heading = sectionHeading(displayBlockTitle(block.title), () => gotoBlockFilter(block));
         const strip = h('div', { class: 'hscroll' });
-        block.content.forEach((it) => strip.append(comicCard(it)));
-        content.append(strip);
+        content.append(heading, strip);
+        addShelf(heading, strip, bi + ':' + (block.id || block.title), block.content);
       });
+      if (!blocks.length && !setting.preferenceRecommendEnabled) {
+        content.append(h('div', { class: 'empty' }, '暂无推荐内容', h('p', null,
+          h('a', { class: 'btn', href: '#/category' }, icon('layout-grid', 16), '浏览分类'))));
+      }
     } catch (e) {
       if (destroyed || isInactive(ctx) || controller.signal.aborted || isAbort(e) || seq !== loadSeq) return;
+      if (content.querySelector('.shelf-controls') && e.status !== 401 && e.status !== 403) {
+        toast('刷新失败，保留现有内容');
+        return;
+      }
       clearEffects();
       content.replaceChildren(errorBox(e.message, loadHome));
       // 不把门禁拒绝当作断网；离线入口不依赖账户、配置或封面请求。
@@ -257,12 +348,12 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   const featuredItems = items.slice(0, 6);
   const slideImages = featuredItems.map((item) => imgSrc(item));
   const slidePosters = [];
-  let suppressSlideOpen = false;
+  let suppressUntil = 0;
   const slides = featuredItems.map((it, i) => {
     const id = String((it && (it.id ?? it.aid ?? it.AID)) || '');
     const canOpen = /^\d+$/.test(id);
-    const open = () => {
-      if (suppressSlideOpen) { suppressSlideOpen = false; return; }
+    const open = (event) => {
+      if (event?.type !== 'keydown' && Date.now() < suppressUntil) { suppressUntil = 0; return; }
       if (canOpen) location.hash = `#/album/${id}`;
     };
     const category = String(it?.category_sub?.title || it?.category?.title || '').trim();
@@ -282,7 +373,7 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
       ...(canOpen ? {
         role: 'button', tabindex: i === 0 ? '0' : '-1', 'aria-label': `查看${it.name || '漫画'}详情`,
         onclick: open,
-        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } },
+        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(e); } },
       } : { 'aria-disabled': 'true' }),
     },
       h('div', { class: 'slide-content' },
@@ -317,7 +408,8 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   const dots = h('div', { class: 'dots' }, dotButtons);
   const prev = h('button', { class: 'swiper-arrow prev', type: 'button', 'aria-label': '上一张精选内容' }, icon('arrow-left', 17));
   const next = h('button', { class: 'swiper-arrow next', type: 'button', 'aria-label': '下一张精选内容' }, icon('arrow-right', 17));
-  const controls = h('div', { class: 'swiper-controls' }, prev, dots, next);
+  const counter = h('span', { class: 'swiper-counter', 'aria-hidden': 'true' }, `1 / ${slides.length}`);
+  const controls = h('div', { class: 'swiper-controls' }, prev, dots, counter, next);
   swiper.append(...slides, controls);
   let cur = 0;
   const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -335,12 +427,16 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
       dots.children[i].setAttribute('aria-current', String(active));
     });
     cur = nextIdx;
-    loadSlideBackground((nextIdx + 1) % slides.length);
+    counter.textContent = `${cur + 1} / ${slides.length}`;
+    if (!globalThis.navigator?.connection?.saveData) loadSlideBackground((nextIdx + 1) % slides.length);
   };
-  let timer = reducedMotion ? null : setInterval(() => show(cur + 1), 5000);
+  let visible = typeof IntersectionObserver !== 'function';
+  let timer = null;
+  let disposed = false;
   const pause = () => { if (timer != null) clearInterval(timer); timer = null; };
   const resume = () => {
-    if (!reducedMotion && !timer && !swiper.matches(':hover') && !swiper.contains(document.activeElement)) {
+    if (!disposed && visible && !document.hidden && !touchTracking && !reducedMotion && !timer
+        && !swiper.matches(':hover') && !swiper.contains(document.activeElement)) {
       timer = setInterval(() => show(cur + 1), 5000);
     }
   };
@@ -361,6 +457,7 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   let touchDeltaY = 0;
   let touchTracking = false;
   const onTouchStart = (e) => {
+    suppressUntil = 0;
     if (!e.touches || e.touches.length !== 1) return;
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
@@ -378,7 +475,7 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
     if (!touchTracking) return;
     touchTracking = false;
     if (Math.abs(touchDeltaX) >= 42 && Math.abs(touchDeltaX) > Math.abs(touchDeltaY) * 1.25) {
-      suppressSlideOpen = true;
+      suppressUntil = Date.now() + 450;
       show(touchDeltaX < 0 ? cur + 1 : cur - 1);
     }
     resume();
@@ -397,8 +494,22 @@ export function buildSwiper(items, cleanups = [], contextTitle = '') {
   swiper.addEventListener('focusin', pause);
   const resumeAfterFocus = (e) => { if (!swiper.contains(e.relatedTarget)) resume(); };
   swiper.addEventListener('focusout', resumeAfterFocus);
+  const visibilityChanged = () => {
+    if (document.hidden || !visible) pause();
+    else resume();
+  };
+  const visibility = visible ? null : new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    visibilityChanged();
+  });
+  visibility?.observe(swiper);
+  document.addEventListener?.('visibilitychange', visibilityChanged);
+  resume();
   cleanups.push(() => {
-    clearInterval(timer);
+    disposed = true;
+    pause();
+    visibility?.disconnect();
+    document.removeEventListener?.('visibilitychange', visibilityChanged);
     swiper.removeEventListener('touchstart', onTouchStart);
     swiper.removeEventListener('touchmove', onTouchMove);
     swiper.removeEventListener('touchend', onTouchEnd);
@@ -422,7 +533,61 @@ const CATEGORY_ORDERS = [
   ['mv_m', '月排行'], ['mv_w', '周排行'], ['mv_t', '日排行'],
 ];
 
-export function searchView(root, params, ctx) {
+// 返回搜索/分类/推荐列表时，直接重放同一个历史条目的连续分页，不串行回源。
+// 仅保留卡片展示字段，沿用 navigationState 的内存、认证世代和淘汰上限。
+function browseList(ctx, filters, load) {
+  const key = 'browse:' + ctx?.entryId;
+  const query = JSON.stringify([filters, setting.blockedTagList]);
+  const token = navigationState.token();
+  const snapshot = ctx?.restoreScroll ? navigationState.get(key, 5 * 60_000) : null;
+  const pages = snapshot?.value.query === query ? snapshot.value.pages : [];
+  let timestamp = pages.length ? snapshot.timestamp : 0;
+  let changed = false;
+  const seen = new Set();
+  let autoLoad = true;
+  function renderPage({ items, hasMore }) {
+    const visible = items.filter((item) => {
+      const id = String(item?.id ?? item?.aid ?? item?.AID ?? '');
+      if (!/^\d+$/.test(id)) return false;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    // 上游可能重复末页，或整页被本地排除。不能由空哨兵无限请求，
+    // 也不能据此断定后面没有结果；保留手动继续按钮。
+    autoLoad = visible.length > 0;
+    return { items: visible.map(comicCard), hasMore };
+  }
+  const list = infiniteList(async (p, signal) => {
+    const result = await load(p, signal);
+    if (signal.aborted || isInactive(ctx)) return { items: [], hasMore: false };
+    if (p === 1) {
+      pages.length = 0;
+      seen.clear();
+      timestamp = Date.now();
+    }
+    if (pages.length === p - 1 && p <= 20 && result.cacheable !== false) {
+      const items = result.items.filter(Boolean).map((item) => ({
+        id: item.id ?? item.aid ?? item.AID, name: item.name, author: item.author,
+        image: imgSrc(item), category: item.category_sub?.title || item.category?.title || item.category,
+      }));
+      pages.push({ items, hasMore: result.hasMore });
+      changed = true;
+    }
+    return renderPage(result);
+  }, { initialPages: () => pages.map(renderPage), autoLoad: () => autoLoad });
+  return {
+    root: list.root,
+    destroy() {
+      list.destroy();
+      if (changed && pages.length && ctx?.entryId != null) {
+        navigationState.save(key, { query, pages }, { token, timestamp });
+      }
+    },
+  };
+}
+
+export function searchView(root, params, ctx, desktopSlot) {
   const rawQuery = params.get('q') || '';
   const parsedQuery = parseSearchSyntax(rawQuery);
   const q = searchContentWithoutExcludedTags(rawQuery);
@@ -449,6 +614,23 @@ export function searchView(root, params, ctx) {
   const filters = h('div');
   page.append(searchBar, filters);
   root.append(page);
+  // 全站只露出一个搜索框；宽屏使用顶栏同一位置。跨断点移动原表单，
+  // 不复制草稿、选区或排序与排除条件，也不额外发起一次查询。
+  if (desktopSlot && typeof window.matchMedia === 'function') {
+    const desktop = window.matchMedia('(min-width: 900px)');
+    const position = () => {
+      if (desktop.matches) desktopSlot.append(searchBar);
+      else if (searchBar.parentNode !== page) page.prepend(searchBar);
+    };
+    position();
+    if (desktop.addEventListener) desktop.addEventListener('change', position);
+    else desktop.addListener(position);
+    ctx.signal.addEventListener('abort', () => {
+      if (desktop.removeEventListener) desktop.removeEventListener('change', position);
+      else desktop.removeListener(position);
+      searchBar.remove();
+    }, { once: true });
+  }
   if (!q) {
     const renderLanding = () => {
       if (autoFocusPending) {
@@ -487,7 +669,7 @@ export function searchView(root, params, ctx) {
       let blocked = false;
       if (allExcludedTags.length) {
         try {
-          const detail = await api.album(data.redirect_aid, signal);
+          const detail = await api.cachedAlbum(data.redirect_aid, signal);
           blocked = isComicBlocked(detail.data || {}, allExcludedTags);
         } catch (e) {
           if (isAbort(e)) throw e;
@@ -496,11 +678,11 @@ export function searchView(root, params, ctx) {
       if (signal.aborted || isInactive(ctx)) return { items: [], hasMore: false };
       if (blocked) toast('该漫画命中排除标签，已隐藏');
       else replaceRouteHash(`#/album/${data.redirect_aid}`);
-      return { items: [], hasMore: false };
+      return { items: [], hasMore: false, cacheable: false };
     }
     const source = data.content || [];
     return {
-      items: filterComics(source, allExcludedTags).map(comicCard),
+      items: filterComics(source, allExcludedTags),
       hasMore: source.length >= 20,
     };
   };
@@ -517,7 +699,7 @@ export function searchView(root, params, ctx) {
         h('a', { class: 'chip' + (val === o ? ' active' : ''), href: searchHref(q, val, excludedTags) }, label)));
     const count = h('div', { class: 'result-count' }, `“${q}” 的搜索结果`,
       excludedTags.length ? ` · 已排除 ${excludedTags.length} 个标签` : '');
-    list = infiniteList(fetchPage);
+    list = browseList(ctx, ['search', q, o, excludedTags], fetchPage);
     filters.replaceChildren(editor, chips, count, list.root);
   };
   renderResults();
@@ -530,10 +712,16 @@ function buildSearchBar(value, onSubmit) {
     title: '清空输入', 'aria-label': '清空输入',
   }, icon('x', 16));
   const input = h('input', {
-    class: 'input',
+    class: 'input', 'aria-label': '搜索漫画、作者、标签或编号', enterkeyhint: 'search',
     placeholder: '搜索漫画 / 作者 / 标签 / ID，可用 -标签 排除',
     value,
     oninput: () => { clearBtn.hidden = !input.value; },
+    onkeydown: (event) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (input.value) clearBtn.click();
+      else input.blur();
+    },
   });
   clearBtn.addEventListener('click', () => {
     input.value = '';
@@ -645,7 +833,7 @@ export function categoryView(root, ctx) {
 
       content.append(h('div', { class: 'list-head' }, h('h2', null, '分类浏览')));
       content.append(sectionHeading('排行榜', null, '按热度浏览'));
-      content.append(h('div', { class: 'chips', style: 'flex-wrap:wrap' },
+      content.append(h('div', { class: 'rank-choices' },
         CATEGORY_ORDERS.map(([order, label]) => h('a', {
           class: 'chip', href: `#/category/list?c=&o=${encodeURIComponent(order)}&title=${encodeURIComponent(label)}`,
         }, label))));
@@ -716,7 +904,7 @@ export function categoryView(root, ctx) {
   };
 }
 
-export function categoryListView(root, params) {
+export function categoryListView(root, params, ctx) {
   const c = params.get('c') || '';
   const o = params.has('o') ? (params.get('o') || '') : '';
   const title = params.get('title') || '';
@@ -732,12 +920,12 @@ export function categoryListView(root, params) {
   page.append(chips);
   root.append(page);
 
-  const list = infiniteList(async (p, signal) => {
+  const list = browseList(ctx, ['category', c, o], async (p, signal) => {
     const res = await api.categoryFilter(c, o, p, signal);
     const data = res.data || {};
     const source = data.content || [];
     return {
-      items: filterComics(source, setting.blockedTagList || []).map(comicCard),
+      items: filterComics(source, setting.blockedTagList || []),
       hasMore: source.length >= 20,
     };
   });
@@ -747,7 +935,7 @@ export function categoryListView(root, params) {
 
 /* ============================== 首页推广列表 ============================== */
 
-export function promoteListView(root, params) {
+export function promoteListView(root, params, ctx) {
   const id = params.get('id') || '';
   const fallback = promoteFallback.get(id);
   const title = params.get('title') || (fallback && fallback.title) || '首页推荐';
@@ -763,7 +951,7 @@ export function promoteListView(root, params) {
   }
 
   let fallbackUsed = false;
-  const list = infiniteList(async (p, signal) => {
+  const list = browseList(ctx, ['promote', id], async (p, signal) => {
     try {
       const res = await api.promoteList(id, p, signal);
       const data = res.data || {};
@@ -771,16 +959,17 @@ export function promoteListView(root, params) {
       const visible = filterComics(content, setting.blockedTagList || []);
       const total = Number(data.total) || 0;
       return {
-        items: visible.map(comicCard),
+        items: visible,
         hasMore: total ? p * 20 < total : content.length >= 20,
       };
     } catch (e) {
       // 旧版后端尚无 promote_list 时，至少展示首页已取得的这一组内容。
-      if (!fallbackUsed && p === 1 && fallback && fallback.content.length && !isAbort(e)) {
+      if (!fallbackUsed && p === 1 && fallback && fallback.content.length && !isAbort(e)
+          && e.status !== 401 && e.status !== 403) {
         fallbackUsed = true;
         toast('完整列表暂不可用，已显示首页缓存内容');
         const visibleFallback = filterComics(fallback.content, setting.blockedTagList || []);
-        return { items: visibleFallback.map(comicCard), hasMore: false };
+        return { items: visibleFallback, hasMore: false, cacheable: false };
       }
       throw e;
     }
@@ -835,7 +1024,7 @@ export function weekView(root, params, ctx) {
         categories.map((c, i) => h('option', {
           value: String(c.id), selected: String(c.id) === curCat,
         }, weekLabel(c, i))));
-      const typeChips = h('div', { class: 'chips' });
+      const typeChips = h('div', { class: 'chips week-types' });
       const listWrap = h('div');
       const pagerWrap = h('div');
 
@@ -853,6 +1042,7 @@ export function weekView(root, params, ctx) {
       function renderTypes() {
         typeChips.replaceChildren(...types.map((t) =>
           chipButton(t.title || t.name || String(t.id), String(t.id) === curType, () => {
+            if (curType === String(t.id)) return;
             curType = String(t.id);
             renderTypes();
             load(1);
@@ -866,24 +1056,24 @@ export function weekView(root, params, ctx) {
 
       async function load(p = 1) {
         if (destroyed || isInactive(ctx)) return;
+        reloadCurrent = () => load(p);
         const seq = ++loadSeq;
         if (loadController) loadController.abort();
         const controller = new AbortController();
         loadController = controller;
         listWrap.replaceChildren(h('div', { class: 'grid', 'aria-label': '正在加载每周必看' }, comicSkeletons()));
         pagerWrap.replaceChildren();
-        replaceCurrentRouteHash(`#/week?id=${encodeURIComponent(curCat)}&type=${encodeURIComponent(curType)}`);
+        replaceCurrentRouteHash(`#/week?id=${encodeURIComponent(curCat)}&type=${encodeURIComponent(curType)}`
+          + (p > 1 ? '&page=' + p : ''));
         try {
           const r = await api.weekFilter(curCat, curType, p, controller.signal);
           if (destroyed || isInactive(ctx) || controller.signal.aborted || seq !== loadSeq) return;
           const d = r.data || {};
           const rawItems = d.list || [];
           const items = filterComics(rawItems, setting.blockedTagList || []);
-          if (!items.length) {
-            listWrap.replaceChildren(h('div', { class: 'empty' }, h('div', { class: 'big' }, icon('calendar-days', 40)), '该期暂无内容'));
-            return;
-          }
-          listWrap.replaceChildren(h('div', { class: 'grid' }, items.map(comicCard)));
+          listWrap.replaceChildren(items.length ? h('div', { class: 'grid' }, items.map(comicCard))
+            : h('div', { class: 'empty' }, h('div', { class: 'big' }, icon('calendar-days', 40)),
+              rawItems.length ? '本页作品已被筛选条件隐藏' : '该期暂无内容'));
           const total = Number(d.total) || 0;
           const pages = Math.max(1, Math.ceil(total / 20));
           if (pages > 1) {
@@ -894,7 +1084,7 @@ export function weekView(root, params, ctx) {
               total: pages,
               onChange: (np) => {
                 load(np);
-                listWrap.scrollIntoView({ block: 'start', behavior: 'smooth' });
+                listWrap.scrollIntoView({ block: 'start' });
               },
             }));
           }
@@ -907,11 +1097,11 @@ export function weekView(root, params, ctx) {
       }
 
       renderTypes();
-      reloadCurrent = () => load(1);
-      load(1);
+      const pageNo = Number(params.get('page'));
+      load(Number.isSafeInteger(pageNo) && pageNo > 0 && pageNo <= 10000 ? pageNo : 1);
     } catch (e) {
       if (destroyed || isInactive(ctx) || isAbort(e)) return;
-      content.replaceChildren(errorBox(e.message));
+      content.replaceChildren(errorBox(e.message, () => ctx?.refresh?.()));
     }
   })();
 
@@ -932,23 +1122,24 @@ function weekLabel(c, index) {
  * 数秒的上游请求。离线续读、省流量模式或页面已离开时不预取；失败静默忽略。
  */
 function prefetchLikelyChapter(id, series, localRec, ctx) {
-  if (localRec?.offline) return;
-  if (typeof navigator !== 'undefined' && navigator.connection?.saveData) return;
+  if (localRec?.offline || ctx?.restoreScroll) return;
   const localPhotoId = String(localRec?.photoId || '');
   const firstId = String(series[0]?.id || '');
   const target = /^\d+$/.test(localPhotoId) ? localPhotoId : (/^\d+$/.test(firstId) ? firstId : String(id));
   if (!/^\d+$/.test(target)) return;
   const shunt = ['1', '2', '3', '4'].includes(String(setting.shunt)) ? String(setting.shunt) : '1';
-  setTimeout(() => {
-    if (ctx && typeof ctx.isActive === 'function' && !ctx.isActive()) return;
-    // 不绑定路由 signal：离开详情页时让服务端照常完成并缓存，进入阅读器即可命中。
-    try { Promise.resolve(api.prefetchChapter(target, shunt)).catch(() => {}); } catch (_) {}
+  const timer = setTimeout(() => {
+    if (isInactive(ctx) || document.hidden) return;
+    // 服务端缓存加载独立于单个请求，离开详情即可取消浏览器侧等待。
+    api.prefetchChapter(target, shunt, ctx?.signal).catch(() => {});
   }, 600);
+  ctx?.signal?.addEventListener('abort', () => clearTimeout(timer), { once: true });
 }
 
 export async function albumView(root, id, ctx) {
   const page = h('div', { class: 'page-wide' });
-  page.append(loadingBox());
+  const loading = loadingBox('正在获取详情…');
+  page.append(loading);
   root.append(page);
   const refreshNotice = h('button', {
     class: 'btn block navigation-update', type: 'button', hidden: true, 'aria-live': 'polite',
@@ -967,12 +1158,12 @@ export async function albumView(root, id, ctx) {
   } catch (e) {
     if (isInactive(ctx)) return;
     if (isAbort(e)) { ctx?.refresh?.(); return; }
-    page.replaceChildren(errorBox(e.message));
+    page.replaceChildren(errorBox(e.message, () => ctx?.refresh?.()));
     return;
   }
 
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    page.replaceChildren(errorBox('详情数据格式异常，请稍后重试'));
+    page.replaceChildren(errorBox('详情数据格式异常，请稍后重试', () => ctx?.refresh?.()));
     return;
   }
 
@@ -992,6 +1183,15 @@ export async function albumView(root, id, ctx) {
     .slice().sort((a, b) => Number(a.sort) - Number(b.sort));
   const relatedList = (Array.isArray(data.related_list) ? data.related_list : [])
     .filter((item) => item && typeof item === 'object' && !Array.isArray(item));
+  const multiChapter = series.length > 1 || (series.length > 0 && Number(data.series_id) > 0);
+  const localRec = getLocalHistory().find((it) => String(it.aid || it.AID) === String(id));
+  const localPhotoId = String(localRec?.photoId || '');
+  const firstId = String(series.find((item) => /^\d+$/.test(item.id))?.id || id);
+  const lastIndex = series.findIndex((item) => String(item.id) === localPhotoId);
+  const canContinue = /^\d+$/.test(localPhotoId) && (localRec.offline || !multiChapter || lastIndex >= 0)
+    && (localPhotoId !== firstId || localRec.page > 0 || localRec.offline);
+  const commentsTitle = h('div', { class: 'section-title comments-heading' }, `评论 (${fmt(data.comment_total)})`);
+  const likeStat = h('span');
 
   const coverSrc = imgSrc({
     id,
@@ -1024,8 +1224,10 @@ export async function albumView(root, id, ctx) {
           }, '复制 JM 号')),
         h('div', { class: 'stats' },
           h('span', null, icon('eye', 14), fmt(data.total_views), ' 阅读'),
-          h('span', null, icon('heart', 14), fmt(data.likes), ' 爱心'),
-          h('span', null, icon('message-square', 14), fmt(data.comment_total), ' 评论'),
+          likeStat,
+          h('button', { class: 'hero-comments', type: 'button',
+            onclick: () => commentsTitle.scrollIntoView({ block: 'start' }),
+          }, icon('message-square', 14), fmt(data.comment_total), ' 评论'),
         ),
       ),
     ),
@@ -1039,22 +1241,25 @@ export async function albumView(root, id, ctx) {
   const favBtn = h('button', { class: 'btn fav', onclick: onFav });
   function renderLikeBtn() {
     likeBtn.classList.toggle('on', !!data.liked);
+    likeBtn.setAttribute('aria-pressed', String(!!data.liked));
+    likeStat.replaceChildren(icon('heart', 14), fmt(data.likes), ' 爱心');
     likeBtn.replaceChildren(icon('heart', 16), `爱心 (${fmt(data.likes)})`);
   }
   function renderFavBtn() {
     favBtn.classList.toggle('on', !!data.is_favorite);
+    favBtn.setAttribute('aria-pressed', String(!!data.is_favorite));
     favBtn.replaceChildren(icon('star', 16), data.is_favorite ? '已收藏' : '收藏');
   }
   renderLikeBtn();
   renderFavBtn();
-  const readBtn = h('button', {
-    class: 'btn primary',
-    onclick: () => {
-      const first = series.length ? series[0] : null;
-      const photoId = /^\d+$/.test(String(first && first.id || '')) ? first.id : id;
-      location.hash = `#/read/${photoId}?aid=${id}`;
-    },
-  }, icon('play', 15), '开始阅读');
+  const startHref = `#/read/${firstId}?aid=${id}`;
+  const readHref = !canContinue ? startHref : localRec.offline
+    ? `#/offline/${id}/${localPhotoId}` : `#/read/${localPhotoId}?aid=${id}`;
+  const lastPage = Math.max(0, Number(localRec?.page) || 0) + 1;
+  const readBtn = h('a', { class: 'btn primary album-read', href: readHref },
+    icon('play', 16), canContinue ? '继续阅读' : '开始阅读',
+    canContinue ? h('span', { class: 'read-position' },
+      (multiChapter && lastIndex >= 0 ? `第 ${lastIndex + 1} 章 · ` : '') + `第 ${lastPage} 页`) : null);
   const downloadBtn = h('button', {
     class: 'btn',
     onclick: async () => {
@@ -1063,11 +1268,13 @@ export async function albumView(root, id, ctx) {
       downloadBtn.textContent = '正在创建缓存任务…';
       try {
         const { queueAlbumDownload } = await import('./downloads.js');
+        if (isInactive(ctx)) return;
         await queueAlbumDownload(id, { album: data, shunt: setting.shunt, concurrency: 3 });
+        if (isInactive(ctx)) return;
         toast('已加入离线下载队列');
         location.hash = '#/downloads';
       } catch (error) {
-        toast(error.message || '创建下载任务失败');
+        if (!isInactive(ctx)) toast(error.message || '创建下载任务失败');
       } finally {
         if (downloadBtn.isConnected) {
           downloadBtn.disabled = false;
@@ -1077,36 +1284,50 @@ export async function albumView(root, id, ctx) {
     },
   }, icon('inbox', 16), '离线缓存');
 
-  // 本地历史：继续阅读
-  const localRec = getLocalHistory().find((it) => String(it.aid || it.AID) === String(id));
-  const localPhotoId = String(localRec?.photoId || '');
-  if (localRec && /^\d+$/.test(localPhotoId)
-      && (localPhotoId !== String(id) || localRec.page > 0 || localRec.offline)) {
-    const localContinueHref = localRec.offline
-      ? `#/offline/${id}/${localPhotoId}`
-      : `#/read/${localPhotoId}?aid=${id}`;
-    body.append(h('button', {
-      class: 'btn block', style: 'margin-bottom:10px',
-      onclick: () => { location.hash = localContinueHref; },
-    }, icon('history', 16), `继续阅读：${localRec.name || ''} 第 ${Number(localRec.page || 0) + 1} 页`));
-  }
-  prefetchLikelyChapter(id, series, localRec, ctx);
+  prefetchLikelyChapter(id, series, canContinue ? localRec : null, ctx);
 
   const refreshBtn = h('button', {
     class: 'btn', type: 'button',
     onclick: async () => {
       refreshBtn.disabled = true;
+      refreshBtn.textContent = '刷新中…';
       try {
-        await api.cachedAlbum(id, ctx?.signal, { force: true });
-        if (!isInactive(ctx)) ctx?.refresh?.();
+        const latest = await api.cachedAlbum(id, ctx?.signal, { force: true });
+        if (isInactive(ctx)) return;
+        if (JSON.stringify(latest.data) === JSON.stringify(data)) {
+          refreshNotice.hidden = true;
+          toast('暂无变化');
+        } else if (refreshBtn.hidden) {
+          // 等待请求时已进入跨组选章，不能重建页面丢掉选择。
+          refreshNotice.hidden = false;
+          toast('章节已更新，完成选章后可刷新');
+        } else ctx?.refresh?.();
       } catch (error) { if (!isInactive(ctx) && !isAbort(error)) toast(error.message); }
-      finally { if (!isInactive(ctx)) refreshBtn.disabled = false; }
+      finally {
+        if (!isInactive(ctx)) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = '刷新章节';
+        }
+      }
     },
   }, '刷新章节');
   const favoritesBack = favoritesReturnTarget()
     ? h('button', { class: 'btn', type: 'button', onclick: returnToFavorites }, icon('arrow-left', 16), '返回收藏')
     : null;
-  body.append(h('div', { class: 'action-bar' }, readBtn, favoritesBack, downloadBtn, favBtn, likeBtn, refreshBtn));
+  const chapterHeading = h('div', { class: 'section-title chapter-section-title', tabindex: '-1' });
+  const directory = multiChapter ? h('button', {
+    type: 'button', class: 'btn album-directory',
+    onclick: () => {
+      chapterHeading.scrollIntoView({ block: 'start' });
+      chapterHeading.focus({ preventScroll: true });
+    },
+  }, icon('list', 17), '目录') : null;
+  body.append(h('div', { class: 'action-bar' },
+    h('div', { class: 'album-reading-actions' }, readBtn, directory),
+    h('div', { class: 'album-actions' }, favBtn, likeBtn, downloadBtn),
+    h('div', { class: 'album-secondary' }, favoritesBack,
+      canContinue ? h('a', { class: 'btn ghost', href: startHref + '&page=0' }, '从头阅读') : null,
+      multiChapter ? null : refreshBtn)));
 
   // 简介
   if (description) {
@@ -1121,13 +1342,17 @@ export async function albumView(root, id, ctx) {
         toggle.setAttribute('aria-expanded', String(expanded));
       },
     }, '展开全部');
-    body.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, '简介'), desc, toggle);
+    body.append(desc, toggle);
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        if (!expanded && desc.clientHeight > 0 && desc.scrollHeight <= desc.clientHeight + 2) {
-          toggle.hidden = true;
-        }
-      });
+      const checkClamp = () => {
+        if (isInactive(ctx) || expanded || !desc.isConnected) return;
+        toggle.hidden = desc.clientHeight > 0 && desc.scrollHeight <= desc.clientHeight + 2;
+      };
+      if (typeof ResizeObserver === 'function') {
+        const resize = new ResizeObserver(checkClamp);
+        resize.observe(desc);
+        ctx?.signal?.addEventListener('abort', () => resize.disconnect(), { once: true });
+      } else requestAnimationFrame(checkClamp);
     }
   }
 
@@ -1138,101 +1363,12 @@ export async function albumView(root, id, ctx) {
       class: 'tag',
       href: `#/search?q=${encodeURIComponent(t)}&o=mr`,
     }, t)));
-    body.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, '标签'), tagLine);
+    body.append(tagLine);
   }
 
   // 章节
-  const seriesId = safeText(data.series_id);
-  if (series.length > 1 || (seriesId && seriesId !== '0')) {
-    const selectable = series.filter((chapter) => /^\d+$/.test(String((chapter && chapter.id) || '')));
-    const selected = new Set();
-    let reverseOrder = false;
-    const selectionText = h('span', { class: 'hint chapter-selection-count', 'aria-live': 'polite' }, '未选择章节');
-    const queueSelected = h('button', { class: 'btn', type: 'button', disabled: true }, icon('inbox', 15), '下载所选');
-    let checkboxes = [];
-    const refreshSelection = () => {
-      selectionText.textContent = selected.size ? `已选择 ${selected.size} / ${selectable.length} 章` : '未选择章节';
-      queueSelected.disabled = selected.size === 0;
-    };
-    queueSelected.onclick = async () => {
-      if (!selected.size || queueSelected.disabled) return;
-      queueSelected.disabled = true;
-      try {
-        const { queueAlbumDownload } = await import('./downloads.js');
-        await queueAlbumDownload(id, {
-          album: data,
-          chapterIds: [...selected],
-          shunt: setting.shunt,
-          concurrency: 3,
-        });
-        toast(`已将 ${selected.size} 章加入离线下载队列`);
-        location.hash = '#/downloads';
-      } catch (error) {
-        toast(error.message || '创建章节下载任务失败');
-      } finally {
-        if (queueSelected.isConnected) refreshSelection();
-      }
-    };
-    const chapterList = h('div', { class: 'chapter-list' });
-    const renderChapterRows = () => {
-      checkboxes = [];
-      chapterList.replaceChildren();
-      const entries = series.map((s, i) => ({ s, i }));
-      if (reverseOrder) entries.reverse();
-      entries.forEach(({ s, i }) => {
-        const chapterId = String((s && s.id) || '');
-        const label = chapterName(s, i);
-        const isCurrent = Boolean(localPhotoId && chapterId === localPhotoId);
-        if (!/^\d+$/.test(chapterId)) {
-          chapterList.append(h('span', { class: 'chapter-item', 'aria-disabled': 'true' }, label));
-          return;
-        }
-        const checkbox = h('input', {
-          type: 'checkbox', value: chapterId, checked: selected.has(chapterId),
-          'aria-label': `选择下载 ${label}`,
-          onchange: () => {
-            if (checkbox.checked) selected.add(chapterId); else selected.delete(chapterId);
-            refreshSelection();
-          },
-        });
-        checkboxes.push(checkbox);
-        chapterList.append(h('div', { class: 'chapter-download-row' },
-          h('div', null,
-            h('a', {
-              class: 'chapter-item' + (isCurrent ? ' is-current' : ''),
-              href: `#/read/${chapterId}?aid=${id}`,
-              ...(isCurrent ? { 'aria-current': 'true', title: `上次阅读：${label}` } : {}),
-            }, label)),
-          h('label', { class: 'chapter-download-check', title: '选择离线下载' }, checkbox, h('span', null, '下载'))));
-      });
-    };
-    const sortToggle = series.length > 4
-      ? h('button', {
-        class: 'btn ghost', type: 'button', 'aria-pressed': 'false',
-        onclick: () => {
-          reverseOrder = !reverseOrder;
-          sortToggle.textContent = reverseOrder ? '倒序 ↓' : '正序 ↑';
-          sortToggle.setAttribute('aria-pressed', String(reverseOrder));
-          renderChapterRows();
-        },
-      }, '正序 ↑')
-      : null;
-    const selectAll = h('button', { class: 'btn ghost', type: 'button', onclick: () => {
-      const allSelected = selected.size === selectable.length;
-      selected.clear();
-      if (!allSelected) selectable.forEach((chapter) => selected.add(String(chapter.id)));
-      checkboxes.forEach((input) => { input.checked = selected.has(input.value); });
-      refreshSelection();
-    } }, '全选 / 取消');
-    body.append(
-      h('div', { class: 'section-title chapter-section-title', style: 'margin-top:16px' },
-        h('span', null, `章节 (${series.length})`),
-        h('div', { class: 'chapter-download-tools' }, selectionText, sortToggle, selectAll, queueSelected)),
-      h('div', { class: 'hint chapter-ai-hint' },
-        '如服务器已配置 AI，符合条件的章节会在后台自动分析；缺失章节名时使用 AI 生成标题，剧情摘要暂不在界面显示。'),
-    );
-    renderChapterRows();
-    body.append(chapterList);
+  if (multiChapter) {
+    appendDirectory(body, chapterHeading, { ctx, id, data, series, lastIndex, refreshBtn });
   }
 
   // 相关推荐
@@ -1245,16 +1381,28 @@ export async function albumView(root, id, ctx) {
   }
 
   // 评论
-  body.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, `评论 (${fmt(data.comment_total)})`));
   const composerWrap = h('div', { class: 'comment-composer' });
   const commentWrap = h('div');
-  body.append(composerWrap, commentWrap);
-  const commentsCtl = buildComments(commentWrap, id, ctx);
-  buildComposer(composerWrap, id, () => commentsCtl.reload(), ctx);
-
-  page.append(hero, body);
+  body.append(commentsTitle, composerWrap, commentWrap);
+  page.replaceChildren(hero, body);
   trackComic(analyticsProof, ctx?.signal);
-  page.querySelector('.spinner')?.closest('.empty')?.remove();
+
+  // 用户可能直接进入阅读器，评论和发表权限不应与章节争抢首屏网络。
+  let commentObserver;
+  let started = false;
+  const loadComments = () => {
+    if (started || isInactive(ctx) || !commentWrap.isConnected) return;
+    started = true;
+    commentObserver?.disconnect();
+    const commentsCtl = buildComments(commentWrap, id, ctx);
+    buildComposer(composerWrap, id, () => commentsCtl.reload(), ctx);
+  };
+  if (typeof IntersectionObserver === 'function') {
+    commentObserver = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadComments();
+    }, { rootMargin: '280px 0px' });
+    commentObserver.observe(commentsTitle);
+  } else loadComments();
   const unsubscribe = navigationState.subscribe((reason) => {
     if (isInactive(ctx)) return;
     if (reason === 'unauthorized') page.replaceChildren(errorBox('登录会话已失效，请重新登录'));
@@ -1304,12 +1452,13 @@ export async function albumView(root, id, ctx) {
             selectedFolder = choice;
           }
         } catch (e) {
-          if (isAbort(e)) throw e;
-          // 老后端没有收藏夹元数据时仍可收藏到默认目录。
+          // 只兼容旧后端没有该接口；权限/网络失败不能静默执行一次收藏切换。
+          if (e.status !== 404 && e.status !== 405) throw e;
         }
       }
+      if (isInactive(ctx) || !favBtn.isConnected) return;
       const res = await api.favorite(id);
-      if (isInactive(ctx)) return;
+      if (isInactive(ctx) || !favBtn.isConnected) return;
       const d = res.data || {};
       data.is_favorite = d.is_favorite ?? !data.is_favorite;
       renderFavBtn();
@@ -1330,9 +1479,162 @@ export async function albumView(root, id, ctx) {
     }
   }
   return () => {
+    commentObserver?.disconnect();
     unsubscribe();
     ctx?.signal?.removeEventListener('abort', unsubscribe);
   };
+}
+
+// 浏览和批量下载使用两种明确的点击行为。按段挂载避免长连载创建数千个节点，
+// 选择集合以章节 ID 为准，翻段、倒序不会串选，也不会在下载时改跳转目标。
+function appendDirectory(body, heading, { ctx, id, data, series, lastIndex, refreshBtn }) {
+  const size = 24;
+  const count = Math.ceil(series.length / size);
+  const key = 'directory:' + ctx?.entryId + ':' + id;
+  const saved = ctx?.restoreScroll && navigationState.get(key, 600_000)?.value;
+  let reversed = !!saved?.reversed;
+  const indexAt = (n) => reversed ? series.length - 1 - n : n;
+  const segmentOfLast = () => lastIndex < 0 ? 0 : Math.floor(indexAt(lastIndex) / size);
+  let segment = Math.min(count - 1, saved?.segment ?? segmentOfLast());
+  let picking = false;
+  let busy = false;
+  const selected = new Set();
+  const list = h('div', { class: 'chapter-list' });
+  const sort = h('button', {
+    class: 'btn ghost', type: 'button', 'aria-pressed': String(reversed),
+    onclick: () => {
+      reversed = !reversed;
+      sort.textContent = reversed ? '倒序 ↓' : '正序 ↑';
+      sort.setAttribute('aria-pressed', String(reversed));
+      change(0);
+    },
+  }, reversed ? '倒序 ↓' : '正序 ↑');
+  const toggle = h('button', {
+    class: 'btn', type: 'button', 'aria-expanded': 'false',
+    onclick: () => {
+      picking = !picking;
+      refreshBtn.hidden = picking;
+      toggle.textContent = picking ? '取消选择' : '选章下载';
+      toggle.setAttribute('aria-expanded', String(picking));
+      if (!picking) selected.clear();
+      render();
+    },
+  }, '选章下载');
+  const last = h('button', {
+    class: 'btn ghost last-chapter', type: 'button', 'aria-label': '定位上次阅读的章节',
+    onclick: () => {
+      if (segment !== segmentOfLast()) change(segmentOfLast());
+      const row = list.querySelector('.is-current');
+      row?.scrollIntoView({ block: 'center' });
+      (row?.querySelector('input') || row)?.focus({ preventScroll: true });
+    },
+  }, icon('history', 14), '上次');
+  const prev = h('button', { class: 'btn', type: 'button', 'aria-label': '上一组章节',
+    onclick: () => change(segment - 1) }, icon('chevron-left', 16));
+  const next = h('button', { class: 'btn', type: 'button', 'aria-label': '下一组章节',
+    onclick: () => change(segment + 1) }, icon('chevron-right', 16));
+  const range = h('select', {
+    class: 'input', 'aria-label': '跳转到章节范围', onchange: () => change(Number(range.value)),
+  });
+  const rangeBar = h('div', { class: 'chapter-range' }, prev, range, next, lastIndex >= 0 ? last : null);
+  const status = h('span', { class: 'chapter-selection-count', 'aria-live': 'polite' });
+  const selectPage = h('button', {
+    type: 'button', class: 'btn ghost',
+    onclick: () => {
+      const boxes = Array.from(list.querySelectorAll('input'));
+      const check = !boxes.every((box) => box.checked);
+      for (const box of boxes) {
+        box.checked = check;
+        if (check) selected.add(box.value); else selected.delete(box.value);
+      }
+      syncSelection();
+    },
+  });
+  const queue = h('button', {
+    type: 'button', class: 'btn primary', disabled: true,
+    onclick: async () => {
+      if (busy || !selected.size || isInactive(ctx)) return;
+      const chapterIds = [...selected];
+      busy = true;
+      syncSelection();
+      try {
+        const { queueAlbumDownload } = await import('./downloads.js');
+        if (isInactive(ctx)) return;
+        await queueAlbumDownload(id, { album: data, chapterIds, shunt: setting.shunt, concurrency: 3 });
+        if (isInactive(ctx)) return;
+        toast(`已将 ${chapterIds.length} 章加入离线下载队列`);
+        location.hash = '#/downloads';
+      } catch (error) {
+        if (!isInactive(ctx)) toast(error.message || '创建章节下载任务失败');
+      } finally {
+        busy = false;
+        if (!isInactive(ctx)) syncSelection();
+      }
+    },
+  }, icon('download', 15), '下载所选');
+  const batch = h('div', { class: 'chapter-batch', hidden: true }, selectPage, status, queue);
+  heading.append(h('h2', null, `章节 (${series.length})`),
+    h('div', { class: 'chapter-download-tools' }, ...(series.length > 4 ? [sort] : []), refreshBtn, toggle));
+  // sticky 选择栏只在章节区内跟随，不遮挡相关推荐和评论。
+  body.append(h('section', { class: 'album-directory-panel' }, heading, count > 1 ? rangeBar : null, batch, list));
+
+  function syncSelection() {
+    const boxes = Array.from(list.querySelectorAll('input'));
+    const all = boxes.length && boxes.every((box) => box.checked);
+    selectPage.textContent = (all ? '取消全选' : '全选') + (count > 1 ? '本组' : '');
+    status.textContent = `已选 ${selected.size} 章`;
+    queue.disabled = busy || !selected.size;
+    selectPage.disabled = busy || !boxes.length;
+    toggle.disabled = busy;
+    for (const box of boxes) box.disabled = busy;
+  }
+  function change(target) {
+    segment = Math.max(0, Math.min(count - 1, target));
+    navigationState.save(key, { segment, reversed });
+    render();
+  }
+  function render() {
+    if (count > 1) {
+      if (range.dataset.order !== String(reversed)) {
+        range.dataset.order = String(reversed);
+        range.replaceChildren(...Array.from({ length: count }, (_, s) => {
+          const start = indexAt(s * size) + 1;
+          const end = indexAt(Math.min(series.length, (s + 1) * size) - 1) + 1;
+          return h('option', { value: s }, `第 ${start} – ${end} 章`);
+        }));
+      }
+      range.value = String(segment);
+      prev.disabled = segment === 0;
+      next.disabled = segment === count - 1;
+    }
+    batch.hidden = !picking;
+    const rows = [];
+    for (let n = segment * size; n < Math.min(series.length, (segment + 1) * size); n++) {
+      const i = indexAt(n);
+      const chapter = series[i];
+      const chapterId = String(chapter.id || '');
+      const label = chapterName(chapter, i);
+      const attrs = { class: 'chapter-item' + (i === lastIndex ? ' is-current' : ''), title: label };
+      const title = h('span', null, label);
+      if (!/^\d+$/.test(chapterId)) {
+        rows.push(h('span', { ...attrs, 'aria-disabled': 'true' }, title));
+      } else if (!picking) {
+        rows.push(h('a', { ...attrs, href: `#/read/${chapterId}?aid=${id}`,
+          'aria-current': i === lastIndex ? 'true' : null }, title));
+      } else {
+        rows.push(h('label', attrs, h('input', {
+          type: 'checkbox', value: chapterId, checked: selected.has(chapterId),
+          onchange: (event) => {
+            if (event.target.checked) selected.add(chapterId); else selected.delete(chapterId);
+            syncSelection();
+          },
+        }), title));
+      }
+    }
+    list.replaceChildren(...rows);
+    if (picking) syncSelection();
+  }
+  render();
 }
 
 function chapterName(chapter, index) {

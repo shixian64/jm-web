@@ -28,6 +28,7 @@
  */
 
 const http = require('http');
+const { once } = require('node:events');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -442,6 +443,8 @@ const SEARCH_CACHE_STALE_MS = 30 * 60 * 1000;
 // 漫画详情含 liked/is_favorite 等用户态字段，只按“会话 + 用户”缓存。
 const ALBUM_CACHE_TTL_MS = 3 * 60 * 1000;
 const ALBUM_CACHE_STALE_MS = 15 * 60 * 1000;
+// 用户明确刷新目录时允许提前重验，但同一会话同一作品短期内的连点仍共用结果。
+const ALBUM_MANUAL_MAX_AGE_MS = 30_000;
 
 /** 无会话匿名 jar：后台任务（预热、章节 AI）只读取公共数据，不携带任何用户 Cookie。 */
 function anonymousJar() {
@@ -472,9 +475,10 @@ function createApiCache(limit) {
     const flight = Promise.resolve().then(loader).then((value) => {
       // 进行中被 deleteWhere 作废的请求仍把结果交给等待者，但不再写回缓存。
       if (flights.get(cacheKey) !== flight) return value;
-      const expiresAt = Date.now() + Math.max(1000, ttlMs);
+      const storedAt = Date.now();
+      const expiresAt = storedAt + Math.max(1000, ttlMs);
       entries.delete(cacheKey);
-      entries.set(cacheKey, { value, expiresAt, staleUntil: expiresAt + Math.max(0, staleMs) });
+      entries.set(cacheKey, { value, storedAt, expiresAt, staleUntil: expiresAt + Math.max(0, staleMs) });
       while (entries.size > limit) entries.delete(entries.keys().next().value);
       return value;
     }).finally(() => {
@@ -484,22 +488,27 @@ function createApiCache(limit) {
     return flight;
   }
 
-  async function get(key, ttlMs, loader, { staleMs = 0 } = {}) {
+  async function get(key, ttlMs, loader, { staleMs = 0, trace, maxAgeMs = Infinity } = {}) {
     const cacheKey = String(key || '');
     const now = Date.now();
-    const hit = entries.get(cacheKey);
+    const existing = entries.get(cacheKey);
+    // 手动重验不先删除旧值：同行的普通读取不受阻，失败后仍可回看。
+    const hit = existing && now - existing.storedAt < maxAgeMs ? existing : null;
     if (hit && hit.expiresAt > now) {
+      if (trace) trace.cache = 'hit';
       entries.delete(cacheKey);
       entries.set(cacheKey, hit);
       return hit.value;
     }
     if (hit && hit.staleUntil > now) {
+      if (trace) trace.cache = 'stale';
       entries.delete(cacheKey);
       entries.set(cacheKey, hit);
       load(cacheKey, ttlMs, staleMs, loader).catch(() => {});
       return hit.value;
     }
-    if (hit) entries.delete(cacheKey);
+    if (existing && existing.staleUntil <= now) entries.delete(cacheKey);
+    if (trace) trace.cache = flights.has(cacheKey) ? 'shared' : 'miss';
     return load(cacheKey, ttlMs, staleMs, loader);
   }
 
@@ -623,16 +632,22 @@ function sourcePageKey(items) {
 
 const BODY_READ_TIMEOUT_MS = 30_000;
 
-function readBody(req, limit = 1 << 20, signal = null, timeoutMs = BODY_READ_TIMEOUT_MS) {
-  return new Promise((resolve, reject) => {
-    const declared = req.headers && req.headers['content-length'] !== undefined
-      ? Number(req.headers['content-length']) : NaN;
-    if (Number.isFinite(declared) && declared > limit) {
-      const overErr = new ApiError('请求体过大', 413);
-      overErr.closeConnection = true;
-      reject(overErr);
-      return;
+async function readBody(req, limit = 1 << 20, signal = null, timeoutMs = BODY_READ_TIMEOUT_MS) {
+  const declared = Number(req.headers?.['content-length']);
+  if (Number.isFinite(declared) && declared > limit) {
+    // 对刚超限的普通上传，在发送 Connection: close 前短暂排空在途字节。
+    // Windows 下仅延迟 req.destroy 仍会在 response.finish 后偶发 RST。
+    // 不缓存或解析超限正文；大包立即拒绝，慢发送也不能无限拖住响应。
+    if (declared <= limit + 65536 && !req.readableEnded && !req.destroyed && !signal?.aborted) {
+      const drained = once(req, 'end', { signal: AbortSignal.timeout(100) });
+      req.resume();
+      await drained.catch(() => {});
     }
+    const overErr = new ApiError('请求体过大', 413);
+    overErr.closeConnection = true;
+    throw overErr;
+  }
+  return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     let settled = false;
@@ -2421,7 +2436,8 @@ async function api(req, res, u, requestSignal) {
       const out = structuredClone(await albumApiStore.get(
         albumCacheKey(jar, dataSource, albumId), ALBUM_CACHE_TTL_MS,
         () => call({ path: '/album', query: { id: albumId }, signal: null }),
-        { staleMs: ALBUM_CACHE_STALE_MS },
+        { staleMs: ALBUM_CACHE_STALE_MS, trace: req.jmwApiTrace,
+          maxAgeMs: q.get('refresh') === '1' ? ALBUM_MANUAL_MAX_AGE_MS : Infinity },
       ));
       const value = out?.data || out; const aid = String(q.get('id') || '');
       const hotPriority = chapterAi.touchPopularity(aid, { weight: 1 });
@@ -2735,6 +2751,10 @@ async function api(req, res, u, requestSignal) {
       const id = q.get('id');
       const shunt = q.get('shunt') || '1';
       if (!id || !/^\d+$/.test(id)) return sendJson(res, 400, { error: '缺少 id' });
+      // 仅用于排查耗时，限定枚举。不能据此认定发生阅读或改变授权、缓存键。
+      const usage = q.get('usage');
+      req.jmwApiTrace.usage = q.get('prefetch') === '1' ? (usage === 'next' ? 'next' : 'prefetch')
+        : ['reader', 'switch', 'download'].includes(usage) ? usage : 'other';
       // 章节图片清单与用户无关；返回详情再进、切章回看、多标签同时打开会
       // 反复请求同一章节（生产均值约 1.1 秒）。短期共享缓存 + single-flight，
       // 失败不缓存。
@@ -2759,14 +2779,21 @@ async function api(req, res, u, requestSignal) {
           if (result.imghost) sanitizeParsedChapterHost(result);
           return result;
         },
-        { staleMs: CHAPTER_CACHE_STALE_MS },
+        { staleMs: CHAPTER_CACHE_STALE_MS, trace: req.jmwApiTrace },
       );
       // 详情页的后台预取（prefetch=1）只预热缓存：不计入热度/AI 队列，也不签发阅读凭证，
       // 否则浏览详情页就会被当作阅读，抬高未读章节的 AI 优先级。
-      if (q.get('prefetch') === '1') return sendJson(res, 200, { code: 200, data: parsed });
+      if (q.get('prefetch') === '1') {
+        // 新版详情页只需要预热成功信号，避免把整份图片列表再传一遍。旧客户端仍获原响应。
+        return sendJson(res, 200, q.get('minimal') === '1' ? { code: 200 } : { code: 200, data: parsed });
+      }
       // 用户访问章节即记录为后台候选；不绑定用户身份，按访问自然提升优先级。
       try { const aid = parsed.aid || id; const hotPriority = chapterAi.touchPopularity(aid, { photoId: id, weight: 2 }); chapterAi.enqueue(aid, id, hotPriority + 100); } catch (_) {}
-      return sendJson(res, 200, { code: 200, data: parsed, analyticsProof: analyticsProof(req, res, parsed.aid, '') });
+      return sendJson(res, 200, {
+        code: 200, data: parsed, analyticsProof: analyticsProof(req, res, parsed.aid, ''),
+        // 仅附加公开的能力位，不进入共享的章节对象；阅读器无须逐章再请求 /config。
+        translation: { available: !!TRANSLATION_SERVICE_URL && !!TRANSLATION_SERVICE_TOKEN },
+      });
     }
 
     /* ---- 图片代理 ---- */
@@ -3199,17 +3226,18 @@ const server = http.createServer(async (req, res) => {
     };
     res.once('finish', () => writeImageLog(false));
     res.once('close', () => writeImageLog(!res.writableEnded && !res.jmwImageTrace.server_aborted));
-  } else {
-    res.on('finish', () => {
-      if (u.pathname.startsWith('/api/')) {
-      // 查询参数可能包含搜索词、用户标识或临时凭据；访问日志只记录路由。
+  } else if (u.pathname.startsWith('/api/')) {
+    // 不回显 query 或缓存键。客户端提前断开时区分本地 499 与真正的网关超时。
+    const writeApiLog = (status) => {
       const trace = req.jmwApiTrace;
-      const suffix = trace && trace.upstream_host
+      let suffix = trace && trace.upstream_host
         ? ` upstream_host=${trace.upstream_host} retry_count=${trace.retry_count}` : '';
-      const message = `${req.method} ${u.pathname} -> ${res.statusCode} (${Date.now() - started}ms)${suffix}`;
+      if (trace?.cache) suffix += ` cache=${trace.cache}`;
+      if (trace?.usage) suffix += ` usage=${trace.usage}`;
+      const message = `${req.method} ${u.pathname} -> ${status} (${Date.now() - started}ms)${suffix}`;
       console.log(`[api] ${message}`);
       features.addLog(
-        res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+        status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info',
         message,
         trace && trace.upstream_host ? {
           request_id: trace.request_id,
@@ -3220,8 +3248,11 @@ const server = http.createServer(async (req, res) => {
           error_type: trace.error_type || '',
         } : undefined,
       );
-      }
-    });
+    };
+    res.once('finish', () => writeApiLog(res.statusCode));
+    if (u.pathname === '/api/chapter' || u.pathname === '/api/album') {
+      res.once('close', () => { if (!res.writableEnded) writeApiLog(499); });
+    }
   }
 
   // 容器/反代健康检查：不验证访问口令，不创建会话，不访问上游。

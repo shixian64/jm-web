@@ -26,7 +26,12 @@ class MemoryCache {
 
   async put(request, response) {
     if (this.putError) throw this.putError;
+    if (this.omit === request) return;
     this.entries.set(cacheKey(request), response.clone());
+  }
+
+  async keys() {
+    return [...this.entries.keys()].map(url => new Request(url));
   }
 
   async match(request) {
@@ -189,7 +194,7 @@ function collectModuleDependencies(entry) {
 }
 
 function verifyShellInventory(shell) {
-  assert.match(workerSource, /const CACHE_VERSION = 'jmw-shell-v40'/, '外壳/版本化模块策略变更必须升级缓存版本');
+  assert.match(workerSource, /const CACHE_VERSION = 'jmw-shell-v41'/, '外壳/版本化模块策略变更必须升级缓存版本');
   const shellSet = new Set(shell);
   assert.strictEqual(shellSet.size, shell.length, 'SHELL 不得包含重复缓存键');
   assert(shellSet.has('/js/navigation.js'), 'SHELL 必须包含 app.js 的 navigation.js 依赖');
@@ -456,10 +461,22 @@ function verifyShellInventory(shell) {
   await assert.rejects(() => versioned.precache(), /interrupted write/);
   versioned.cacheStorage.open = open;
   assert.strictEqual(await versioned.activeCache(), oldSlot);
+  versioned.cacheStorage.open = async (name) => {
+    const slot = await open(name);
+    if (name === versioned.cacheVersion) slot.omit = '/js/api.js';
+    return slot;
+  };
+  await assert.rejects(() => versioned.precache(), /写入不完整/);
+  versioned.cacheStorage.open = open;
+  assert.strictEqual(await versioned.activeCache(), oldSlot, '写入静默失败时不能发布残缺槽');
   const control = await open(versioned.cacheVersion + '-control');
   control.putError = new Error('commit failed');
   await assert.rejects(() => versioned.precache(), /commit failed/);
   control.putError = null;
+  assert.strictEqual(await versioned.activeCache(), oldSlot);
+  control.omit = '/.jmw-shell-active';
+  await assert.rejects(() => versioned.precache(), /版本切换未确认/);
+  control.omit = null;
   assert.strictEqual(await versioned.activeCache(), oldSlot);
   versioned.setFetch(offline);
   assert.strictEqual(await (await versioned.navigate('/')).text(), oldHtml);
@@ -485,12 +502,41 @@ function verifyShellInventory(shell) {
   const indexPath = path.join(PUBLIC, 'index.html');
   const assets = createStaticAssets({ publicDir: PUBLIC });
   const indexEntry = await assets.loadIndex(indexPath, fs.statSync(indexPath));
-  const real = createWorkerHarness((url) => {
-    if (url === '/' || url === '/index.html') return networkResponse(indexEntry.body, 'text/html', url);
+  const generated = indexEntry.body.toString('utf8');
+  const versions = JSON.parse(/<script type="importmap">(.+?)<\/script>/.exec(generated)[1]).imports;
+  const requested = [];
+  const viaEdge = (url, init) => {
+    requested.push(url);
+    if (url === '/' || url === '/index.html') return networkResponse(generated, 'text/html', url);
+    const pathname = new URL(url, ORIGIN).pathname;
     const mime = shellResponse(url).headers.get('content-type');
-    return networkResponse(fs.readFileSync(path.join(PUBLIC, url)), mime, url);
-  });
+    const response = networkResponse(fs.readFileSync(path.join(PUBLIC, pathname)), mime, url);
+    if (codePaths.includes(pathname)) {
+      assert.strictEqual(init.cache, 'default', '版本化预缓存可复用 HTTP 缓存');
+      response.headers.set('Cache-Control', versions[pathname] === url ? 'public, immutable' : 'no-store');
+    }
+    return response;
+  };
+  const real = createWorkerHarness(viaEdge);
   await real.lifecycle('install');
+  for (const name of codePaths) {
+    assert(requested.includes(versions[name]) && !requested.includes(name), '必须使用入口版本：' + name);
+  }
+  const beforeBad = await real.activeCache();
+  for (const bad of ['https://example.invalid/api/me', '/api/me', '/js/ui.js?v=0000000000000000',
+    '/js/api.js?v=0123456789abcdef&extra=1', '/js/api.js?v=0123456789abcdef']) {
+    const changed = generated.replaceAll(versions['/js/api.js'], bad);
+    real.setFetch((url, init) => {
+      if (url === '/' || url === '/index.html') return networkResponse(changed, 'text/html', url);
+      if (url === '/js/api.js?v=0123456789abcdef') {
+        return networkResponse(fs.readFileSync(path.join(PUBLIC, 'js/api.js')), 'text/javascript', url);
+      }
+      return viaEdge(url, init);
+    });
+    await assert.rejects(() => real.precache(), /无法预缓存/);
+    assert(!requested.includes(bad), '不能从入口引入其他资源');
+    assert.strictEqual(await real.activeCache(), beforeBad);
+  }
   real.setFetch(offline);
   const cachedIndex = await (await real.navigate('/')).text();
   assert.strictEqual(cachedIndex, indexEntry.body.toString('utf8'));

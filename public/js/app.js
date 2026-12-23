@@ -2,11 +2,11 @@
 import { applyTheme, setting } from './store.js';
 import { api, prefetchBootHome, markBootSeen, primeBootMe, commentAvatarSrc } from './api.js';
 import { startAnalytics, trackPage } from './analytics-client.js';
-import { h, toast, errorBox, routeErrorMessage, disposeImageRetries, observeImageRetries } from './ui.js';
+import { h, toast, errorBox, loadingBox, routeErrorMessage, disposeImageRetries, observeImageRetries } from './ui.js';
 import { icon, brandLogo } from './icons.js';
 import { homeView, searchView, categoryView, categoryListView, promoteListView, weekView, albumView } from './views.js';
 import { registerOfflineWorker } from './offline.js';
-import { NAV_STATE_KEY, hashRouteKey, rememberRouteEntry } from './navigation.js';
+import { NAV_STATE_KEY, hashRouteKey, rememberRouteEntry, backWithinApp } from './navigation.js';
 // advanced.js 承载本地应用锁，必须在任何网络探测前就绪，因此保持静态导入。
 import {
   advancedHubView, blockedTagsView, paletteView, securityView, backupView, personasView,
@@ -34,7 +34,38 @@ const loadAnalytics = lazyModule(() => import('./analytics-view.js'));
 // 模块加载期间路由可能已经离开；此时不得再向共享的 main 渲染旧页面。
 function lazyView(loader, mount) {
   return async (r, m, q, ctx) => {
-    const mod = await loader();
+    // 命中模块缓存时不闪骨架。弱网下动态 import 不能取消，允许直接离开，
+    // 且迟到的模块和失败提示都不能覆盖新路由。
+    let pending;
+    const back = () => h('button', {
+      class: 'btn', type: 'button', onclick: () => backWithinApp(),
+    }, icon('arrow-left', 16), '返回');
+    const timer = setTimeout(() => {
+      if (!ctx.isActive()) return;
+      pending = loadingBox();
+      pending.append(back());
+      r.append(pending);
+    }, 180);
+    const cancel = () => clearTimeout(timer);
+    ctx.signal.addEventListener('abort', cancel, { once: true });
+    let mod;
+    try {
+      mod = await loader();
+    } catch (_) {
+      if (ctx.isActive()) {
+        // 浏览器可能记住本页的模块加载失败；整页刷新才会重新获取版本表。
+        const error = errorBox('页面资源加载失败，请检查网络后刷新。');
+        error.append(back(), h('button', {
+          class: 'btn primary', type: 'button', onclick: () => location.reload(),
+        }, '刷新页面'));
+        r.replaceChildren(error);
+      }
+      return undefined;
+    } finally {
+      cancel();
+      ctx.signal.removeEventListener('abort', cancel);
+      pending?.remove();
+    }
     if (!ctx.isActive()) return undefined;
     return mount(mod, r, m, q, ctx);
   };
@@ -50,9 +81,13 @@ function preloadReaderModules() {
   const resolve = typeof import.meta.resolve === 'function' ? import.meta.resolve.bind(import.meta) : null;
   if (!resolve) return;
   const run = () => {
+    const connection = navigator.connection;
+    if (navigator.onLine === false || document.hidden || isLocalAppLocked() || accessGateOpen
+        || connection?.saveData || /2g/.test(connection?.effectiveType)
+        || /^#\/(?:read|offline)\//.test(location.hash)) return;
     for (const specifier of ['./reader.js', './reader-settings.js']) {
       try {
-        document.head.append(h('link', { rel: 'modulepreload', href: resolve(specifier) }));
+        document.head.append(h('link', { rel: 'modulepreload', fetchpriority: 'low', href: resolve(specifier) }));
       } catch (_) {}
     }
   };
@@ -87,6 +122,7 @@ const searchInput = h('input', {
   class: 'input', placeholder: '搜索漫画…（按 / 快速聚焦）', 'aria-label': '搜索漫画',
   oninput: syncTopSearchClear,
   onkeydown: (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       const v = searchInput.value.trim();
       if (v) location.hash = `#/search?q=${encodeURIComponent(v)}&o=mr`;
@@ -101,7 +137,12 @@ const searchInput = h('input', {
   },
 });
 
-const topbar = h('div', { id: 'topbar' },
+const backAction = h('button', {
+  class: 'icon-btn route-back', type: 'button', hidden: true, 'aria-label': '返回上一页',
+  onclick: () => backWithinApp(),
+}, icon('arrow-left', 20));
+const searchSlot = h('div', { class: 'top-search-slot' });
+const topbar = h('div', { id: 'topbar' }, backAction,
   h('a', { class: 'logo', href: '#/', 'aria-label': 'JM Web 首页' },
     h('span', { class: 'logo-mark', 'aria-hidden': 'true' }, brandLogo(22)),
     h('span', { class: 'logo-word' }, 'Web'),
@@ -112,13 +153,23 @@ const topbar = h('div', { id: 'topbar' },
     navLink('#/week', '每周必看'),
     navLink('#/favorites', '收藏'),
   ),
+  searchSlot,
   h('div', { class: 'top-search' },
     h('span', { class: 'search-leading', 'aria-hidden': 'true' }, icon('search', 17)),
     searchInput,
     searchClearBtn,
   ),
   h('div', { class: 'spacer' }),
-  h('button', { class: 'icon-btn mobile-search', dataset: { topAction: 'search' }, title: '搜索', 'aria-label': '打开搜索', onclick: () => { location.hash = '#/search'; } }, icon('search', 19)),
+  h('button', {
+    class: 'icon-btn mobile-search', dataset: { topAction: 'search' }, title: '搜索', 'aria-label': '打开搜索',
+    onclick: () => {
+      const field = main.querySelector('.search-input-wrap input');
+      if (!field) { location.hash = '#/search'; return; }
+      // 再点搜索是编辑当前条件，不清掉已有关键词、草稿和结果列表。
+      field.focus();
+      field.select();
+    },
+  }, icon('search', 19)),
   h('a', { class: 'icon-btn', href: '#/analytics', dataset: { topAction: 'analytics' }, title: '数据统计', 'aria-label': '打开数据统计' }, icon('chart', 20)),
   h('button', { class: 'icon-btn', dataset: { topAction: 'settings' }, title: '设置', 'aria-label': '打开设置', onclick: () => { location.hash = '#/settings'; } }, icon('settings', 20)),
   avatarMini,
@@ -139,7 +190,7 @@ const routes = [
   { re: /^\/analytics\/?$/, view: lazyView(loadAnalytics, (mod, r, _m, q, ctx) => mod.analyticsView(r, q, ctx)) },
   { re: /^\/popular\/?$/, view: lazyView(loadAnalytics, (mod, r, _m, q, ctx) => mod.analyticsView(r, q, ctx, true)) },
   { re: /^\/$/, view: (r, _m, _q, ctx) => homeView(r, ctx) },
-  { re: /^\/search\/?$/, view: (r, _m, q, ctx) => searchView(r, q, ctx) },
+  { re: /^\/search\/?$/, view: (r, _m, q, ctx) => searchView(r, q, ctx, searchSlot) },
   { re: /^\/category\/list\/?$/, view: (r, _m, q, ctx) => categoryListView(r, q, ctx) },
   { re: /^\/promote\/list\/?$/, view: (r, _m, q, ctx) => promoteListView(r, q, ctx) },
   { re: /^\/category\/?$/, view: (r, _m, _q, ctx) => categoryView(r, ctx) },
@@ -189,17 +240,34 @@ let cancelScheduledScroll = null;
 // 重新验证：并发 401 只建一个 gate；验证成功后只刷新头像并恢复当前路由，
 // 不重复添加监听器、不重启应用。
 let accessGateOpen = false;
+async function requireAccess(onSuccess) {
+  accessGateOpen = true;
+  // 401 是明确拒绝，不等同于离线。等待门禁模块期间停掉当前视图，避免在
+  // 模块加载失败、切换 hash 或多个请求同时过期时继续展示历史/下载或发请求。
+  rememberCurrentScroll();
+  currentRouteEntryId = null;
+  currentCleanup?.();
+  currentCleanup = null;
+  app.classList.add('checking-access');
+  main.replaceChildren(loadingBox('正在打开访问验证…'));
+  try {
+    const { passwordGate } = await import('./gate.js');
+    if (isLocalAppLocked()) {
+      await new Promise(resolve => window.addEventListener('jmw-local-unlocked', resolve, { once: true }));
+    }
+    main.replaceChildren();
+    passwordGate(() => {
+      app.classList.remove('checking-access');
+      onSuccess();
+    });
+  } catch (_) {
+    main.replaceChildren(errorBox('无法加载访问验证，请检查网络后重试。', () => location.reload()));
+  }
+}
+
 async function revalidateAccess() {
   if (accessGateOpen) return;
-  accessGateOpen = true;
-  let passwordGate;
-  try {
-    ({ passwordGate } = await import('./gate.js'));
-  } catch (_) {
-    accessGateOpen = false;
-    return;
-  }
-  passwordGate(() => {
+  await requireAccess(() => {
     accessGateOpen = false;
     refreshAvatar();
     render(prepareHashNavigation());
@@ -283,7 +351,9 @@ function scheduleRouteScroll(ctx, targetY, { restore = false } = {}) {
     if (!focusDone) {
       focusDone = true;
       // View 若已主动聚焦输入框（如新搜索页），路由层不再把焦点抢回 main。
-      if (!main.contains(document.activeElement)) main.focus({ preventScroll: true });
+      if (!main.contains(document.activeElement) && !searchSlot.contains(document.activeElement)) {
+        main.focus({ preventScroll: true });
+      }
     }
     if (!restore || desired <= 1) return stop();
 
@@ -314,7 +384,7 @@ function scheduleRouteScroll(ctx, targetY, { restore = false } = {}) {
 ensureInitialRouteEntry();
 
 function mountShell() {
-  app.replaceChildren(skipLink, topbar, main, tabbar);
+  if (main.parentNode !== app) app.replaceChildren(skipLink, topbar, main, tabbar);
 }
 
 function navLink(href, label) {
@@ -327,6 +397,7 @@ function tab(href, ic, label, nav = href) {
 }
 
 function render(navigation = {}) {
+  if (accessGateOpen) return;
   const previousEntryId = currentRouteEntryId;
   rememberCurrentScroll();
   if (cancelScheduledScroll) cancelScheduledScroll();
@@ -438,6 +509,7 @@ function render(navigation = {}) {
 }
 
 function highlightNav(path, searchParams = null) {
+  backAction.hidden = !/^\/(album\/|search\/?$|category\/list|promote\/list)/.test(path);
   if (path.startsWith('/search') && searchParams && document.activeElement !== searchInput) {
     searchInput.value = searchParams.get('q') || '';
     syncTopSearchClear();
@@ -473,6 +545,22 @@ function highlightNav(path, searchParams = null) {
 }
 
 function installShellEnhancements() {
+  // 重复点击当前导航项回到顶部，保留已加载内容和周榜期数，不新增历史项。
+  const reselect = (event) => {
+    if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const link = event.target.closest('a[data-nav], a.logo');
+    if (!link) return;
+    const current = new URLSearchParams(location.hash.split('?')[1]);
+    const url = link.getAttribute('href');
+    const [target, query] = url.split('?');
+    if ((location.hash || '#/').split('?')[0] !== target) return;
+    for (const [key, value] of new URLSearchParams(query)) if (current.get(key) !== value) return;
+    event.preventDefault();
+    cancelScheduledScroll?.();
+    window.scrollTo({ top: 0, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  };
+  topbar.addEventListener('click', reselect);
+  tabbar.addEventListener('click', reselect);
   if (typeof window.matchMedia === 'function') {
     const schemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
     const onScheme = () => { if (setting.theme === 'auto') applyTheme(); };
@@ -480,16 +568,17 @@ function installShellEnhancements() {
     else if (typeof schemeMedia.addListener === 'function') schemeMedia.addListener(onScheme);
   }
   window.addEventListener('keydown', (e) => {
-    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (e.key !== '/' || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
     const tag = String(e.target?.tagName || '').toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
     if (isLocalAppLocked() || accessGateOpen || currentRouteIsFullScreen
         || document.body.classList.contains('modal-open')
         || document.querySelector('.onboarding-overlay')) return;
-    if (searchInput.offsetParent !== null) {
+    const field = searchSlot.querySelector('input') || main.querySelector('.search-input-wrap input') || searchInput;
+    if (field.offsetParent !== null) {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      field.focus();
+      field.select();
     }
   });
 }
@@ -501,6 +590,8 @@ function startApplication() {
   accessGateOpen = false;
   if (applicationStarted) return;
   applicationStarted = true;
+  app.classList.remove('checking-access');
+  ensureInitialRouteEntry();
   markBootSeen();
   startAnalytics({ canTrack: () => !isLocalAppLocked() && !accessGateOpen && !location.hash.startsWith('#/offline/') });
   window.addEventListener('hashchange', () => render(prepareHashNavigation()));
@@ -519,6 +610,8 @@ async function boot() {
   if (isLocalAppLocked()) {
     await new Promise((resolve) => window.addEventListener('jmw-local-unlocked', resolve, { once: true }));
   }
+  app.classList.add('checking-access');
+  main.replaceChildren(loadingBox('正在连接…'));
 
   // 首页与门禁检查并行请求，省去一次串行往返；门禁拦截时预取结果被丢弃。
   const bootPath = location.hash.replace(/^#/, '').split('?')[0] || '/';
@@ -529,12 +622,7 @@ async function boot() {
   const accessProbeTimer = setTimeout(() => accessProbe.abort(), 8000);
   try {
     const res = await fetch('/api/me', { signal: accessProbe.signal });
-    if (res.status === 401) {
-      accessGateOpen = true;
-      const { passwordGate } = await import('./gate.js');
-      passwordGate(startApplication);
-      return;
-    }
+    if (res.status === 401) return requireAccess(startApplication);
     if (res.ok) {
       try { primeBootMe(await res.json()); } catch (_) {}
     }

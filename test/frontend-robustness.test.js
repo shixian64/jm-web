@@ -491,7 +491,13 @@ function jsonResponse(body, status = 200) {
   assert.strictEqual((startSource.match(/addEventListener\('hashchange'/g) || []).length, 1);
   assert.strictEqual((startSource.match(/\brender\(\);/g) || []).length, 1);
   assert.ok(!/\brender\(\);/.test(bootSource), 'boot 不得在门禁判断前直接 render');
-  assert.ok(bootSource.indexOf("await fetch('/api/me'") < bootSource.indexOf('passwordGate(startApplication)'));
+  assert.match(bootSource, /await fetch\('\/api\/me'[\s\S]*if \(res\.status === 401\) return requireAccess\(startApplication\);/,
+    '探测得到明确 401 后必须交由门禁验证，不能落入网络失败的启动路径');
+  const gateSource = appSource.slice(appSource.indexOf('async function requireAccess('),
+    appSource.indexOf('async function revalidateAccess('));
+  assert.match(gateSource, /passwordGate\(\(\) => \{[\s\S]*onSuccess\(\);/);
+  assert.doesNotMatch(gateSource.slice(gateSource.indexOf('catch (')), /onSuccess\(\)|startApplication\(\)/,
+    '门禁模块加载失败不得允许进入应用');
   assert.match(bootSource, /catch \(e\)[\s\S]*startApplication\(\);/,
     '门禁探测网络失败后必须进入可见的应用错误态');
   assert.match(bootSource, /new AbortController\(\)/,

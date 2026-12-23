@@ -7,6 +7,7 @@ import {
   getOfflineStorageEstimate,
   requestPersistentStorage,
   checkOfflineIntegrity,
+  ensureOfflineStyles,
 } from './offline.js';
 import { exportAlbumZip, exportAlbumPdf, exportChapterZip, exportChapterPdf } from './export.js';
 import { setting } from './store.js';
@@ -23,12 +24,6 @@ function element(tag, attrs, ...children) {
   }
   for (const child of children.flat()) if (child != null) node.append(child.nodeType ? child : document.createTextNode(String(child)));
   return node;
-}
-
-function ensureStyles() {
-  if (document.querySelector('link[data-jmw-offline-style]')) return;
-  const link = element('link', { rel: 'stylesheet', href: '/css/offline.css', 'data-jmw-offline-style': '1' });
-  document.head.append(link);
 }
 
 function bytes(value) {
@@ -86,7 +81,7 @@ function actionButton(label, fn, kind = '') {
  */
 export function mountDownloadCenter(root, options = {}) {
   if (!root || !root.appendChild) throw new TypeError('mountDownloadCenter 需要 DOM 根节点');
-  ensureStyles();
+  ensureOfflineStyles();
   let destroyed = false;
   let taskRenderTimer = 0;
   let pendingTasks = null;
@@ -144,13 +139,24 @@ export function mountDownloadCenter(root, options = {}) {
     taskEmpty,
   );
   const storageText = element('span', { class: 'download-storage', text: '正在统计空间…' });
+  const shellStatus = element('p', { role: 'status' });
+  let worker;
+  try { worker = globalThis.navigator?.serviceWorker; } catch (_) { /* 受限窗口可能拒绝访问 */ }
+  function showShellStatus() {
+    if (destroyed) return;
+    shellStatus.textContent = worker?.controller
+      ? '下载后的正文保存在当前浏览器，可断网阅读。'
+      : '当前页面尚未启用离线启动。首次准备需联网；若一直未就绪，请检查浏览器的网站存储权限。';
+  }
+  showShellStatus();
+  worker?.addEventListener('controllerchange', showShellStatus);
   const container = element('div', { class: 'download-center' },
     element('header', { class: 'download-center-head' },
       element('div', { class: 'download-head-copy' },
         subpageBackLink('#/user', '个人中心'),
         element('span', { class: 'download-kicker', text: '本地资料库' }),
         element('h1', { text: '下载与离线' }),
-        element('p', { text: '下载后的正文保存在当前浏览器，可断网阅读。' }),
+        shellStatus,
       ),
       element('div', { class: 'download-head-meta' },
         storageText,
@@ -679,6 +685,7 @@ export function mountDownloadCenter(root, options = {}) {
     if (destroyed) return;
     destroyed = true;
     unsubscribe();
+    worker?.removeEventListener('controllerchange', showShellStatus);
     if (taskRenderTimer) clearTimeout(taskRenderTimer);
     taskRenderTimer = 0;
     pendingTasks = null;

@@ -19,7 +19,7 @@ const path = require('path');
   };
 
   const { NAV_STATE_KEY, hashRouteKey, replaceCurrentRouteHash, replaceRouteHash, takeReaderStart,
-    rememberRouteEntry, clearRouteTrail, favoritesReturnTarget, returnToFavorites } = await import(moduleUrl);
+    rememberRouteEntry, clearRouteTrail, favoritesReturnTarget, returnToFavorites, backWithinApp } = await import(moduleUrl);
   assert.strictEqual(hashRouteKey('/search?q=test'), '#/search?q=test');
   assert.strictEqual(hashRouteKey(), '#/week?id=old');
 
@@ -96,6 +96,25 @@ const path = require('path');
   visit(231, '#/album/11');
   history.state[NAV_STATE_KEY].id = 999;
   assert.equal(favoritesReturnTarget(), null, 'marker 不匹配时禁止跨历史跳转');
+
+  let backs = 0;
+  history.back = () => backs++;
+  history.length = 500;
+  clearRouteTrail();
+  visit(301, '#/album/3');
+  backWithinApp();
+  assert.equal(location.hash, '#/', '外站深链回退到站内，不猜测历史距离');
+  visit(302, '#/album/4?from=home');
+  visit(303, '#/read/41?aid=4');
+  backWithinApp('#/album/4', { matchPath: true });
+  assert.equal(backs, 1, '同作品不同 query 可以直接后退');
+  backWithinApp('#/album/5', { matchPath: true });
+  assert.equal(backs, 1);
+  assert.equal(location.hash, '#/album/5');
+  history.state[NAV_STATE_KEY].id = 304;
+  backWithinApp();
+  assert.equal(backs, 1, '当前 marker 与历史轨迹不符时不得后退');
+  assert.equal(location.hash, '#/');
 
   // 锁定实际调用接线，而不仅仅测试独立帮助函数。
   const app = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');

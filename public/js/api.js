@@ -260,7 +260,7 @@ export const api = {
   promoteList: (id, page, signal) => request(`/promote_list?id=${encodeURIComponent(id)}&page=${page}`, { signal }),
   album: (id, signal) => request(`/album?id=${id}`, { signal }),
   cachedAlbum: (id, signal, options = {}) => navigationCache.read(
-    albumCacheKey(id), (sharedSignal) => request(`/album?id=${id}`, { signal: sharedSignal }),
+    albumCacheKey(id), (sharedSignal) => request(`/album?id=${id}${options.force ? '&refresh=1' : ''}`, { signal: sharedSignal }),
     {
       ...options,
       signal,
@@ -270,7 +270,16 @@ export const api = {
   ),
   chapter: (id, shunt, signal) => request(`/chapter?id=${id}&shunt=${shunt || 1}`, { signal }),
   // 仅预热服务端章节缓存；服务端不计热度、不签发阅读凭证。
-  prefetchChapter: (id, shunt) => request(`/chapter?id=${id}&shunt=${shunt || 1}&prefetch=1`),
+  prefetchChapter: (id, shunt, signal, { next = false } = {}) => {
+    const connection = globalThis.navigator?.connection;
+    if (signal?.aborted || globalThis.navigator?.onLine === false || connection?.saveData
+        || /2g/.test(connection?.effectiveType) || document.hidden
+        || document.documentElement.dataset.appLocked === '1' || document.getElementById('app')?.inert) {
+      return Promise.resolve();
+    }
+    return request(`/chapter?id=${id}&shunt=${shunt || 1}&prefetch=1&minimal=1`
+      + (next ? '&usage=next' : ''), { signal, priority: 'low' });
+  },
   chapterAi: (aid, photoId, signal) => request(`/chapter-ai?aid=${encodeURIComponent(aid)}${photoId ? `&photoId=${encodeURIComponent(photoId)}` : ''}`, { signal }),
   search: (q, o, page, signal) => request(`/search?q=${encodeURIComponent(q)}&o=${o}&page=${page}`, { signal }),
   categories: (signal) => request('/categories', { signal }),

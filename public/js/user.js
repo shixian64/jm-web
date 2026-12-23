@@ -440,9 +440,12 @@ function renderProfile(page, me, ctx, reload, beforeReplace) {
   const pct = Math.min(100, Math.round((Number(me.expPercent) || (exp / next) * 100)));
   const initialFavoriteCount = finiteNonNegative(me.album_favorites);
   const favoriteMax = finiteNonNegative(me.album_favorites_max);
+  const capacityLabel = (count) => {
+    const used = count === null ? '—' : Math.floor(count);
+    return favoriteMax > 0 ? `${used}/${Math.floor(favoriteMax)}` : String(used);
+  };
   const favoriteCapacity = statCell(
-    `${initialFavoriteCount === null ? 0 : Math.floor(initialFavoriteCount)}/${favoriteMax === null ? 0 : Math.floor(favoriteMax)}`,
-    '收藏容量',
+    capacityLabel(initialFavoriteCount), favoriteMax > 0 ? '收藏容量' : '已收藏',
   );
 
   page.replaceChildren(
@@ -501,7 +504,7 @@ function renderProfile(page, me, ctx, reload, beforeReplace) {
     updateFavoriteCount: (count) => {
       const normalized = finiteNonNegative(count);
       if (normalized === null || favoriteCapacity.isConnected === false) return;
-      favoriteCapacity._statValue.textContent = `${Math.floor(normalized)}/${favoriteMax === null ? 0 : Math.floor(favoriteMax)}`;
+      favoriteCapacity._statValue.textContent = capacityLabel(normalized);
     },
   };
 }
@@ -749,12 +752,17 @@ export function favoritesView(root, params, ctx) {
   let fetchedAt = cached?.timestamp || Date.now();
   let destroyed = false;
   let hasUpdates = false;
-  let batchingCards = false;
+  let visibleCount = 0;
   let backgroundController = new AbortController();
   const inactive = () => destroyed || isInactive(ctx);
   const cancelBackground = () => backgroundController.abort();
   ctx?.signal?.addEventListener('abort', cancelBackground, { once: true });
   const page = h('div', { class: 'page collect-page' });
+  let batch = null;
+  let loadingAll = null;
+  let paused = false;
+  let selectionStale = false;
+  let filtering = false;
   const updateNotice = h('button', {
     class: 'btn block navigation-update', type: 'button', hidden: true, 'aria-live': 'polite',
     onclick: () => { if (ctx?.refresh) ctx.refresh(); else list?.refresh(); },
@@ -779,6 +787,7 @@ export function favoritesView(root, params, ctx) {
       filterToggle.setAttribute('aria-expanded', String(expanded));
       filterPanel.hidden = !expanded;
       filterToggle.classList.toggle('active', expanded);
+      if (expanded) renderFacets();
     },
   }, icon('filter', 16), h('span', null, '筛选'), icon('chevron-down', 14));
   const manageBar = h('div', { class: 'favorite-manage' });
@@ -815,17 +824,11 @@ export function favoritesView(root, params, ctx) {
       'aria-current': v === o ? 'page' : null,
     }, l)));
   page.append(
-    h('header', { class: 'favorite-header' },
-      h('div', { class: 'favorite-title-block' },
-        h('div', { class: 'favorite-kicker' }, icon('star', 13), '个人资料库'),
-        h('h1', null, '我的收藏'),
-        h('p', null, '整理想看的作品，快速回到下一次阅读。')),
-      h('div', { class: 'favorite-header-mark', 'aria-hidden': 'true' }, icon('star', 30))),
+    h('header', { class: 'favorite-header' }, h('h1', null, '我的收藏'), manageBar),
     h('section', { class: 'favorite-workbench', 'aria-label': '收藏管理' },
       h('div', { class: 'favorite-folder-row' },
         h('div', { class: 'favorite-section-label' }, icon('folder', 15), h('span', null, '收藏夹')),
-        folderWrap,
-        manageBar),
+        folderWrap),
       scopeHint,
       h('div', { class: 'favorite-toolbar' }, searchBox, orderSwitch, filterToggle),
       filterPanel),
@@ -835,6 +838,7 @@ export function favoritesView(root, params, ctx) {
       h('button', {
         class: 'favorite-select-visible', type: 'button',
         onclick: () => {
+          if (batch || selectionStale) return;
           const visibleCards = [...cards.values()].filter((card) => !card.hidden);
           const shouldSelect = visibleCards.some((card) => !selected.has(card.dataset.favoriteId));
           visibleCards.forEach((card) => {
@@ -864,6 +868,13 @@ export function favoritesView(root, params, ctx) {
       href: `#/favorites?o=${encodeURIComponent(o)}&folder=${encodeURIComponent(id)}`,
       'aria-current': String(id) === String(folderId) ? 'page' : null,
     }, sessionFolderIds.has(String(id)) ? `${name}（本会话）` : name)));
+    const activeFolder = folderWrap.querySelector('a[aria-current="page"]');
+    if (activeFolder && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => {
+      if (inactive() || !activeFolder.isConnected) return;
+      const { left, right } = activeFolder.getBoundingClientRect();
+      const bounds = folderWrap.getBoundingClientRect();
+      if (left < bounds.left || right > bounds.right) folderWrap.scrollLeft += left - bounds.left - 10;
+    });
     const currentName = folders.find(([id]) => id === String(folderId))?.[1] || '收藏夹';
     const libraryTitle = page.querySelector('.favorite-library-head h2');
     if (libraryTitle) libraryTitle.textContent = currentName === '全部' ? '全部作品' : currentName;
@@ -920,72 +931,94 @@ export function favoritesView(root, params, ctx) {
     manageBar.replaceChildren(create, rename, remove);
   }
 
-  let localMutationDepth = 0;
-  function pruneSnapshotItems(removedIds) {
-    if (!removedIds.length || !rawPages.length) return;
-    const dropSet = new Set(removedIds.map(String));
-    rawPages = rawPages.map((res) => {
-      if (!res?.data || !Array.isArray(res.data.list)) return res;
-      return {
-        ...res,
-        data: {
-          ...res.data,
-          list: res.data.list.filter((it) => !dropSet.has(itemIdText(it))),
-        },
-      };
-    });
+  let allLoaded = false;
+
+  // 收藏接口是切换而非幂等删除。锁定确认过的 ID；离页、身份变化或结果不明时
+  // 不再发下一项，也不重放当前请求。已经发出的写操作仍等它完成。
+  async function runBatch(target = null) {
+    if (batch || selectionStale || inactive() || !selected.size) return;
+    const ids = [...selected];
+    const task = { stop: false };
+    batch = task;
+    loadingAll = null;
+    backgroundController.abort();
+    const progress = h('span', { class: 'favorite-selection-count' }, `0 / ${ids.length}`);
+    const stop = h('button', { class: 'btn', type: 'button', onclick: () => {
+      task.stop = true;
+      stop.disabled = true;
+      stop.textContent = '正在停止…';
+    } }, '停止');
+    selectionBar.replaceChildren(progress, stop);
+    const controls = [page.querySelector('.favorite-select-visible'), ...page.querySelectorAll('input[data-select]')];
+    for (const control of controls) if (control && !control.disabled) {
+      control.disabled = true;
+      control.dataset.batchDisabled = '1';
+    }
+    const done = [];
+    let cloud = 0;
+    let uncertain = false;
+    try {
+      for (const id of ids) {
+        if (task.stop || inactive()) break;
+        const result = target ? await api.favoriteFolder('move', target[0], '', id) : await api.favorite(id);
+        if (inactive()) return;
+        if (!target && result?.data?.is_favorite === true) {
+          uncertain = true;
+          break;
+        }
+        if (result?.scope === 'cloud') cloud++;
+        done.push(id);
+        progress.textContent = `${target ? '移动' : '取消收藏'} · ${done.length} / ${ids.length}`;
+      }
+    } catch (_) {
+      uncertain = true;
+    } finally {
+      batch = null;
+    }
+    if (inactive()) return;
+    for (const control of controls) if (control?.dataset.batchDisabled) {
+      control.disabled = false;
+      delete control.dataset.batchDisabled;
+    }
+    if (!target || folderId !== '0') done.forEach(dropFavoriteCard);
+    for (const id of done) selected.delete(id);
+    if (uncertain) {
+      // 切换操作可能已在上游生效，必须重新读取列表才能再次操作。
+      selectionStale = true;
+      selected.clear();
+      for (const control of controls) if (control) control.disabled = true;
+    }
+    cacheToken = navigationState.token();
+    cacheRevision = undefined;
+    // 取消收藏可能移动上游分页边界；不要用缩短的旧页拼接新的下一页。
+    if (uncertain || (!target && done.length) || (folderId !== '0' && done.length)) {
+      rawPages = [];
+      showUpdate();
+    } else saveSnapshot();
+    const scope = target && done.length ? `（云端 ${cloud}，本会话 ${done.length - cloud}）` : '';
+    toast(`已${target ? '移动' : '取消收藏'} ${done.length}/${ids.length} 项${scope}`
+      + (uncertain ? '，结果未确认，请刷新核对' : task.stop ? '，已停止' : ''));
+    updateSelectionBar();
+    filterCards();
+    renderFacets();
+    list?.resume();
   }
 
-  function updateSelectionBar() {
-    if (!selected.size) {
-      selectionBar.hidden = true;
-      selectionBar.replaceChildren();
-      cards.forEach((card) => {
-        card.classList.remove('is-selected');
-        const box = card.querySelector('input[data-select]');
-        if (box) box.checked = false;
-      });
-      return;
-    }
-    selectionBar.hidden = false;
+  function updateSelectionBar(sync = true) {
+    if (batch) return;
+    selectionBar.hidden = !selected.size;
+    if (sync) cards.forEach((card, id) => {
+      const checked = selected.has(id);
+      card.classList.toggle('is-selected', checked);
+      const box = card.querySelector('input[data-select]');
+      if (box) box.checked = checked;
+    });
+    if (!selected.size) { selectionBar.replaceChildren(); return; }
     const move = h('button', {
       class: 'btn primary', type: 'button',
       onclick: async () => {
         const target = await chooseFolder(folders, `移动 ${selected.size} 项到…`, folderId);
-        if (!target) return;
-        move.disabled = true;
-        let success = 0;
-        let cloud = 0;
-        let session = 0;
-        const movedIds = [];
-        localMutationDepth++;
-        try {
-          for (const id of [...selected]) {
-            try {
-              const result = await api.favoriteFolder('move', target[0], '', id);
-              if (result?.scope === 'cloud') cloud++; else session++;
-              success++;
-              movedIds.push(id);
-            }
-            catch (_) { /* 汇总提示，继续处理其他项 */ }
-          }
-        } finally {
-          localMutationDepth = Math.max(0, localMutationDepth - 1);
-        }
-        const scopeText = cloud && session
-          ? `（云端 ${cloud}，仅本会话 ${session}）`
-          : (cloud ? '（已同步云端）' : '（仅本会话）');
-        toast(`已移动 ${success}/${selected.size} 项到 ${target[1]}${scopeText}`);
-        if (folderId !== '0' && movedIds.length) {
-          movedIds.forEach(dropFavoriteCard);
-          pruneSnapshotItems(movedIds);
-        }
-        cacheToken = navigationState.token();
-        cacheRevision = undefined;
-        saveSnapshot();
-        selected.clear();
-        updateSelectionBar();
-        filterCards();
+        if (target && !inactive()) await runBatch(target);
       },
     }, icon('folder', 15), '移动到收藏夹');
     const unfavorite = h('button', {
@@ -997,68 +1030,48 @@ export function favoritesView(root, params, ctx) {
           confirmText: '取消收藏',
           danger: true,
         });
-        if (!ok) return;
-        unfavorite.disabled = true;
-        let success = 0;
-        const removedIds = [];
-        localMutationDepth++;
-        try {
-          for (const id of [...selected]) {
-            try {
-              await api.favorite(id);
-              dropFavoriteCard(id);
-              removedIds.push(id);
-              success++;
-            } catch (_) { /* 汇总提示 */ }
-          }
-        } finally {
-          localMutationDepth = Math.max(0, localMutationDepth - 1);
-        }
-        if (removedIds.length) pruneSnapshotItems(removedIds);
-        cacheToken = navigationState.token();
-        cacheRevision = undefined;
-        saveSnapshot();
-        selected.clear();
-        toast(`已取消收藏 ${success} 项`);
-        updateSelectionBar();
-        filterCards();
+        if (ok && !inactive()) await runBatch();
       },
     }, icon('trash-2', 15), '取消收藏');
     selectionBar.replaceChildren(
       h('div', { class: 'favorite-selection-count' }, icon('check-square', 17), h('strong', null, `已选择 ${selected.size} 项`)),
       h('div', { class: 'favorite-selection-actions' }, move, unfavorite,
-      h('button', {
-        class: 'btn', type: 'button',
-        onclick: () => {
+        h('button', { class: 'btn', type: 'button', onclick: () => {
           selected.clear();
-          cards.forEach((card) => {
-            const box = card.querySelector('input[data-select]');
-            if (box) box.checked = false;
-            card.classList.remove('is-selected');
-          });
           updateSelectionBar();
-        },
-      }, '完成')));
+        } }, '完成')));
   }
 
-  function filterCards() {
-    if (inactive() || batchingCards) return;
+  function filterCards(appended) {
+    if (inactive()) return;
     const query = localSearch.value.trim().toLocaleLowerCase();
-    let visible = 0;
-    cards.forEach((card) => {
+    const tags = [...selectedTags];
+    const authors = [...selectedAuthors];
+    // 分页只判定新增卡片。改变过滤条件或批量操作完成才重新扫描整库。
+    let visible = appended ? visibleCount : 0;
+    (appended || cards).forEach((card) => {
       const meta = card._favoriteMeta || { tags: [], authors: [] };
-      const chosen = [...selectedTags].map((value) => meta.tags.includes(value))
-        .concat([...selectedAuthors].map((value) => meta.authors.includes(value)));
-      const facetMatch = !chosen.length || (filterLogic === 'and' ? chosen.every(Boolean) : chosen.some(Boolean));
-      card.hidden = !(facetMatch && (!query || card.dataset.search.includes(query)));
+      const facetMatch = (!tags.length && !authors.length) || (filterLogic === 'and'
+        ? tags.every((tag) => meta.tags.includes(tag)) && authors.every((name) => meta.authors.includes(name))
+        : tags.some((tag) => meta.tags.includes(tag)) || authors.some((name) => meta.authors.includes(name)));
+      const hidden = !(facetMatch && (!query || card.dataset.search.includes(query)));
+      if (card.hidden !== hidden) card.hidden = hidden;
       if (!card.hidden) visible++;
     });
+    visibleCount = visible;
     clearSearch.hidden = !query;
     const hasFilters = !!query || selectedTags.size > 0 || selectedAuthors.size > 0;
+    const nowFiltering = hasFilters && visible < cards.size;
+    if (nowFiltering !== filtering) {
+      filtering = nowFiltering;
+      if (!filtering) paused = false;
+      list?.resume();
+    }
+    filterToggle.classList.toggle('active', !filterPanel.hidden || tags.length + authors.length > 0);
     filterEmpty.hidden = !(hasFilters && cards.size > 0 && visible === 0);
     libraryMeta.textContent = hasFilters
       ? `${visible} 个匹配结果 · 已加载 ${cards.size} 部`
-      : `已加载 ${cards.size} 部${cards.size ? ' · 向下滚动继续加载' : ''}`;
+      : `已加载 ${cards.size} 部${cards.size && !allLoaded ? ' · 向下滚动继续加载' : ''}`;
   }
 
   function facetChips(counts, selected, emptyText) {
@@ -1073,7 +1086,8 @@ export function favoritesView(root, params, ctx) {
   function renderFacets() {
     if (inactive()) return;
     facetRenderQueued = false;
-    const logic = h('select', { class: 'input', style: 'width:auto;min-width:100px' },
+    if (filterPanel.hidden) return;
+    const logic = h('select', { class: 'input', 'aria-label': '筛选匹配方式', style: 'width:auto;min-width:100px' },
       h('option', { value: 'and', selected: filterLogic === 'and' }, '全部满足'),
       h('option', { value: 'or', selected: filterLogic === 'or' }, '任一满足'));
     logic.onchange = () => { filterLogic = logic.value; filterCards(); };
@@ -1081,15 +1095,33 @@ export function favoritesView(root, params, ctx) {
       h('div', { class: 'favorite-filter-head' },
         h('div', null, h('strong', null, '精细筛选'), h('span', null, '组合标签和作者，快速缩小范围')),
         h('div', { class: 'favorite-filter-actions' }, logic,
-          h('button', { class: 'btn', type: 'button', onclick: async (event) => {
-            const button = event.currentTarget; button.disabled = true; button.textContent = '正在加载全部收藏…';
-            try {
-              const allRes = await list?.loadAll(500);
-              button.textContent = allRes?.finished === false ? '已加载前 500 页' : '已加载完整收藏';
+          h('button', { class: 'btn', type: 'button', disabled: !!batch || allLoaded || hasUpdates, onclick: async () => {
+            if (loadingAll) {
+              loadingAll = null;
+              paused = true;
+              saveSnapshot();
+              renderFacets();
+              list.resume();
+              return;
             }
-            catch (_) { button.textContent = '加载全部后筛选'; }
-            finally { button.disabled = false; renderFacets(); filterCards(); }
-          } }, '加载全部'),
+            const task = {};
+            paused = false;
+            loadingAll = task;
+            renderFacets();
+            try {
+              const result = await list.loadAll(500, () => loadingAll === task && !inactive());
+              if (loadingAll !== task || inactive()) return;
+              if (!result.finished && !result.failed) toast('已达到本轮加载上限，可继续加载');
+            } finally {
+              if (loadingAll === task && !inactive()) {
+                loadingAll = null;
+                paused = !allLoaded;
+                saveSnapshot();
+                renderFacets();
+                list.resume();
+              }
+            }
+          } }, allLoaded ? '已加载全部' : loadingAll ? '停止加载' : '加载全部'),
           h('button', { class: 'btn ghost', type: 'button', onclick: () => {
             selectedTags.clear(); selectedAuthors.clear(); localSearch.value = ''; renderFacets(); filterCards();
           } }, '重置'))),
@@ -1103,7 +1135,7 @@ export function favoritesView(root, params, ctx) {
   }
 
   function scheduleFacetRender() {
-    if (facetRenderQueued) return;
+    if (filterPanel.hidden || facetRenderQueued || loadingAll) return;
     facetRenderQueued = true;
     queueMicrotask(() => { if (!inactive()) renderFacets(); });
   }
@@ -1132,7 +1164,10 @@ export function favoritesView(root, params, ctx) {
     // 即使上游在同一页内重复返回记录，也不能把同一个 DOM 节点再次追加到
     // 网格（append 已存在节点会把它移动到末尾，表现为“重复加载”）。
     if (mapKey && cards.has(mapKey)) return null;
-    const card = comicCard(item);
+    // 选择框与详情链接是兄弟节点，触屏选择、键盘空格不触发导航。
+    const link = comicCard(item);
+    link.dataset.favoriteId = id;
+    const card = h('div', { class: 'comic-card-stack' }, link);
     card.dataset.favoriteCard = '1';
     card.dataset.favoriteId = id;
     const authors = (Array.isArray(item.author) ? item.author : [item.author]).map((x) => String(x || '').trim()).filter(Boolean);
@@ -1140,7 +1175,7 @@ export function favoritesView(root, params, ctx) {
     card.dataset.search = [item.name, ...authors, ...tags].filter(Boolean).join(' ').toLocaleLowerCase();
     card._favoriteMeta = { authors, tags };
     const checkbox = h('input', {
-      type: 'checkbox', 'data-select': '1', disabled: !id,
+      type: 'checkbox', 'data-select': '1', disabled: !id || selectionStale,
       'aria-label': `选择${item.name || id || '该作品'}`,
       class: 'favorite-card-check',
       onclick: (e) => e.stopPropagation(),
@@ -1148,7 +1183,7 @@ export function favoritesView(root, params, ctx) {
       onchange: (e) => {
         if (e.target.checked) selected.add(id); else selected.delete(id);
         card.classList.toggle('is-selected', e.target.checked);
-        updateSelectionBar();
+        updateSelectionBar(false);
       },
     });
     card.append(checkbox);
@@ -1158,7 +1193,6 @@ export function favoritesView(root, params, ctx) {
       authors.forEach((value) => authorCounts.set(value, (authorCounts.get(value) || 0) + 1));
       scheduleFacetRender();
     }
-    filterCards();
     return card;
   }
 
@@ -1177,6 +1211,9 @@ export function favoritesView(root, params, ctx) {
       seenFavoritePages.clear();
       cards.clear();
       selected.clear();
+      visibleCount = 0;
+      selectionStale = false;
+      page.querySelector('.favorite-select-visible').disabled = false;
       tagCounts.clear();
       authorCounts.clear();
       updateSelectionBar();
@@ -1202,26 +1239,22 @@ export function favoritesView(root, params, ctx) {
     const source = filterComics(deduped.items, setting.blockedTagList || []);
     const declaredCount = finiteNonNegative(d.source_count);
     const sourceCount = Math.max(rawList.length, declaredCount ?? 0);
-    batchingCards = true;
-    let items;
-    try { items = source.map(decorateFavorite).filter(Boolean); }
-    finally { batchingCards = false; }
-    filterCards();
+    allLoaded = !userListPageHasMore({
+      total: d.total, page: p, sourceCount,
+      repeated: repeatedPage || (rawList.length > 0 && !deduped.hasNew),
+    });
+    const items = source.map(decorateFavorite).filter(Boolean);
+    filterCards(items);
     return {
       items,
       // 本地收藏夹映射按上游分页后过滤，当前页为空不代表后续页也为空；
       // 但整页均为已见内容或上游重复末页时必须停止，防止无限请求。
-      hasMore: userListPageHasMore({
-        total: d.total,
-        page: p,
-        sourceCount,
-        repeated: repeatedPage || (rawList.length > 0 && !deduped.hasNew),
-      }),
+      hasMore: !allLoaded,
     };
   }
 
   function saveSnapshot() {
-    if (!rawPages.length) return;
+    if (!rawPages.length || batch || hasUpdates) return;
     const nextRevision = navigationState.save(cacheKey, { pages: rawPages }, {
       token: cacheToken, timestamp: fetchedAt, expectedRevision: cacheRevision,
     });
@@ -1276,12 +1309,18 @@ export function favoritesView(root, params, ctx) {
     const result = processFavoritePage(p, res);
     if (p === 1) { rawPages = []; fetchedAt = Date.now(); }
     rawPages[p - 1] = res;
-    saveSnapshot();
+    // 加载全部时只在完成、停止或离开时序列化，避免每新增一页都复制整库。
+    if (!loadingAll) saveSnapshot();
     return result;
   }, {
     initialPages: () => rawPages.map((res, index) => processFavoritePage(index + 1, res)),
-    canLoadMore: () => !hasUpdates && !inactive(),
+    canLoadMore: () => !batch && !hasUpdates && !inactive(),
+    canRefresh: () => !batch,
+    // 本地筛选会把哨兵拉到视口中，不得因此自动下载整个收藏库。
+    autoLoad: () => !filtering && !batch && !loadingAll && !paused && !hasUpdates,
     onRefresh: () => {
+      loadingAll = null;
+      paused = false;
       backgroundController.abort();
       backgroundController = new AbortController();
       navigationState.invalidateFavorites();
@@ -1303,16 +1342,18 @@ export function favoritesView(root, params, ctx) {
   const unsubscribe = navigationState.subscribe((reason) => {
     if (inactive()) return;
     if (reason === 'unauthorized') {
+      destroyed = true;
       list.destroy();
       backgroundController.abort();
       page.replaceChildren(errorBox('登录会话已失效，请重新登录'));
     } else if (['auth', 'source', 'host', 'all'].includes(reason)) {
+      destroyed = true;
       list.destroy();
       backgroundController.abort();
       page.replaceChildren(loadingBox());
       ctx?.refresh?.();
     } else if (reason === 'favorites') {
-      if (localMutationDepth > 0) cacheToken = navigationState.token();
+      if (batch) cacheToken = navigationState.token();
       else showUpdate();
     }
     else if (reason === 'album') cacheToken = navigationState.token();
@@ -1514,72 +1555,113 @@ export function watchHistoryView(root) {
 
 /* ============================== 本地阅读记录 ============================== */
 
-export function localHistoryView(root) {
+export function localHistoryView(root, ctx) {
   const page = h('div', { class: 'page page-medium history-page' });
+  const key = 'local-history:' + ctx?.entryId;
+  const token = navigationState.token();
+  const saved = ctx?.restoreScroll && navigationState.get(key, 300_000)?.value;
+  const step = 30;
+  let limit = saved?.limit || step;
+  let history = getLocalHistory();
+  const search = h('input', {
+    class: 'input', type: 'search', placeholder: '搜索名称或 JM 号', 'aria-label': '搜索本地记录',
+    value: saved?.query || '', oninput: () => { limit = step; render(); },
+  });
+  const clear = h('button', {
+    class: 'btn ghost sm', type: 'button', onclick: () => remove(),
+  }, icon('trash-2', 15), '清空全部');
+  const list = h('div');
+  const more = h('button', {
+    class: 'btn block', type: 'button', onclick: () => {
+      const start = limit;
+      limit += step;
+      render();
+      list.children[start]?.querySelector('a')?.focus({ preventScroll: true });
+    },
+  });
+  const count = h('span', { class: 'hint', role: 'status' });
+  const controls = h('div', { class: 'local-history-controls' }, search, count);
+  page.append(subpageBackLink('#/user', '个人中心'),
+    h('div', { class: 'local-history-head' }, h('h2', null, '本地阅读记录'), clear),
+    controls, list, more);
   root.append(page);
 
-  const render = () => {
-    const hist = getLocalHistory();
-    page.replaceChildren(h('div', { class: 'list-head' },
-      subpageBackLink('#/user', '个人中心'),
-      h('h2', null, '本地阅读记录'),
-      h('p', { class: 'hint' }, '仅保存在本设备浏览器中，无需登录'),
-    ));
-    if (!hist.length) {
-      page.append(h('div', { class: 'empty' }, h('div', { class: 'big' }, icon('smartphone', 40)), '还没有阅读记录'));
-      return;
-    }
-    page.append(h('button', {
-      class: 'btn', type: 'button', style: 'margin:4px 2px 12px',
-      onclick: async () => {
-        const ok = await confirmDialog({
-          title: '清空本地阅读记录',
-          message: `确定清空本设备上的全部 ${hist.length} 条阅读记录吗？此操作不可恢复。`,
-          confirmText: '清空记录',
-          danger: true,
-        });
-        if (!ok) return;
-        clearLocalHistory();
-        toast('本地阅读记录已清空');
-        render();
-      },
-    }, icon('trash-2', 15), '清空记录'));
-
-    const list = h('div');
-    hist.forEach((it) => {
-      const photoId = String(it.photoId || it.chapterId || it.aid || it.AID || '');
-      const aid = String(it.aid || it.AID || '');
-      const href = localHistoryHref(it);
-      const canOpen = !!href;
-      // 本地记录与云端历史保持一致：先看作品主页，再由主页的“继续阅读”
-      // 按记录中的章节/离线状态进入阅读器，避免直接跳过作品上下文。
-      const open = () => { if (canOpen) location.hash = href; };
-      const coverImage = h('img', { loading: 'lazy', alt: it.name || '漫画封面', fetchpriority: 'low' });
-      const coverHost = h('div', { class: 'local-history-cover' }, coverImage);
-      installImageRetry(coverImage, imgSrc({ ...it, aid }), { lazy: true });
-      const item = h('div', {
-        class: 'comment-item local-history-item',
-        style: canOpen ? 'cursor:pointer' : '',
-        ...(canOpen ? { role: 'button', tabindex: '0', 'aria-label': `查看${it.name || '漫画'}主页`, onclick: open } : { 'aria-disabled': 'true' }),
-      },
-        coverHost,
-        h('div', { class: 'body' },
-          h('div', { class: 'name' }, it.name || `漫画 ${aid}`),
-          h('div', { class: 'foot' },
-            it.total ? `读到第 ${Number(it.page || 0) + 1} / ${it.total} 页 · ` : '',
-            fmtTime(it.ts))),
-        h('button', {
-          class: 'icon-btn', type: 'button', title: '删除这条记录', 'aria-label': `删除${it.name || '漫画'}的本地阅读记录`,
-          onclick: (event) => { event.stopPropagation(); removeLocalHistory(aid, photoId); render(); },
-        }, icon('trash-2', 17)),
-      );
-      if (canOpen) item.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
-      list.append(item);
+  async function remove(record, button) {
+    const ok = await confirmDialog({
+      title: record ? '删除本地记录' : '清空本地阅读记录',
+      message: record ? `同时移除《${record.name}》本章的本地阅读进度？`
+        : `确定清空本设备上的全部 ${history.length} 条阅读记录和进度吗？此操作不可恢复。`,
+      confirmText: record ? '删除' : '清空全部', danger: true,
     });
-    page.append(list);
-  };
+    if (!ok || isInactive(ctx)) return;
+    try {
+      if (record) {
+        const row = button.closest('.local-history-item');
+        const next = row.nextElementSibling || row.previousElementSibling;
+        removeLocalHistory(record.aid, record.photoId);
+        history = history.filter(item => keyText(item.aid) !== record.aid || keyText(item.photoId) !== record.photoId);
+        render();
+        next?.querySelector('a')?.focus({ preventScroll: true });
+      } else {
+        clearLocalHistory();
+        search.value = '';
+        history = [];
+        render();
+      }
+      toast(record ? '已删除本地记录' : '本地阅读记录已清空');
+    } catch (_) { toast('无法更新本地记录，请检查浏览器存储权限'); }
+  }
+
+  function historyRow(item) {
+    const aid = keyText(item.aid || item.AID);
+    const photoId = keyText(item.photoId || item.chapterId);
+    const name = keyText(item.name) || `漫画 ${aid}`;
+    const href = localHistoryHref(item);
+    const resume = href && /^\d+$/.test(photoId)
+      ? (item.offline ? `#/offline/${aid}/${photoId}` : `#/read/${photoId}?aid=${aid}`) : '';
+    const total = Math.max(0, Number(item.total) || 0);
+    const current = Math.min(total, Math.max(0, Number(item.page) || 0) + 1);
+    const image = h('img', { loading: 'lazy', alt: '', fetchpriority: 'low' });
+    installImageRetry(image, imgSrc({ ...item, aid }), { lazy: true });
+    const info = [item.offline ? '离线' : '', total ? `第 ${current} / ${total} 页` : '', fmtTime(item.ts)];
+    return h('div', { class: 'local-history-item' },
+      h('a', { class: 'local-history-album', href: href || null, 'aria-label': `查看${name}主页` },
+        h('div', { class: 'local-history-cover' }, image),
+        h('div', { class: 'body' },
+          h('div', { class: 'name' }, name),
+          h('div', { class: 'foot' }, info.filter(Boolean).join(' · ')),
+          total ? h('div', { class: 'continue-progress' },
+            h('i', { style: { width: Math.round(100 * current / total) + '%' } })) : null)),
+      resume ? h('a', { class: 'btn history-resume', href: resume, 'aria-label': `继续阅读${name}` },
+        icon('play', 15), '续读') : null,
+      h('button', {
+        class: 'icon-btn', type: 'button', title: '删除记录', 'aria-label': `删除${name}的本地阅读记录`,
+        onclick: event => remove({ aid, photoId, name }, event.currentTarget),
+      }, icon('trash-2', 17)));
+  }
+
+  // 只保留当前显示的节点。筛选时复用交集，不重复取消/重发这部分封面请求。
+  let rows = new Map();
+  function render() {
+    const q = search.value.trim().toLocaleLowerCase();
+    const matches = q ? history.filter(item =>
+      [item.name, 'JM' + (item.aid || item.AID)].join(' ').toLocaleLowerCase().includes(q)) : history;
+    const next = new Map();
+    for (const item of matches.slice(0, limit)) next.set(item, rows.get(item) || historyRow(item));
+    rows = next;
+    list.replaceChildren(...rows.values());
+    clear.hidden = controls.hidden = !history.length;
+    count.textContent = q ? `${matches.length} / ${history.length}` : `${history.length} 条`;
+    more.hidden = matches.length <= limit;
+    if (!more.hidden) more.textContent = `显示更多（还有 ${matches.length - limit} 条）`;
+    if (!matches.length) list.append(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, icon('smartphone', 40)), q ? '没有匹配的记录' : '还没有阅读记录'));
+  }
 
   render();
+  return () => {
+    if (history.length) navigationState.save(key, { query: search.value, limit }, { token });
+  };
 }
 
 /* ============================== 我的评论 ============================== */

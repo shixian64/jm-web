@@ -1,13 +1,13 @@
 // 阅读器：滚动 / 左右翻页 / 纯点击，Canvas 解扰，预加载，章节抽屉与阅读中设置
 // 协议与还原算法对齐 jm-mobile 的 ComicReadViewModel + ComicPicImageState
-import { apiRequest, chapterImgSrc, chapterImgDirectSrc, imgSrc, selectedDataSource } from './api.js';
+import { api, apiRequest, chapterImgSrc, chapterImgDirectSrc, imgSrc, selectedDataSource } from './api.js';
 import { trackComic } from './analytics-client.js';
-import { setting, updateSetting, recordAlbumHistory } from './store.js';
+import { setting, updateSetting, getLocalHistory, recordAlbumHistory } from './store.js';
 import { needsScramble, decodeFromBlob } from './descramble.js';
 import { h } from './ui.js';
 import { icon } from './icons.js';
 import { createReaderSettings } from './reader-settings.js';
-import { favoritesReturnTarget, returnToFavorites, replaceRouteHash, takeReaderStart } from './navigation.js';
+import { backWithinApp, favoritesReturnTarget, returnToFavorites, replaceRouteHash, takeReaderStart } from './navigation.js';
 import {
   getOfflineAlbum, getOfflineChapter, getOfflineImage, deleteOfflineImage,
   listOfflineChapters, listOfflineImages,
@@ -411,7 +411,7 @@ export function nearestReaderSlot(slots, center) {
 }
 
 export function mountReader(root, photoId, query, options = {}) {
-  const aid = query.get('aid') || '';
+  const aid = /^\d+$/.test(query.get('aid')) ? query.get('aid') : '';
   const requestedPage = query.get('page') ?? takeReaderStart();
   const offline = options.offline === true;
   const body = document.body;
@@ -442,7 +442,7 @@ export function mountReader(root, photoId, query, options = {}) {
     rawBytes: 0,
     dims: new Map(),     // idx -> {width, height}
     destroyed: false,
-    // null 表示能力尚未从 /api/config 确认；确认失败时按关闭处理。
+    // null 表示能力尚未从章节响应或旧版 /api/config 确认；确认失败时按关闭处理。
     translationAvailable: offline ? false : null,
     showingOriginal: false,
     peekingOriginal: false,
@@ -564,7 +564,38 @@ export function mountReader(root, photoId, query, options = {}) {
   const hint = h('div', { class: 'r-hint', role: 'status', 'aria-live': 'polite' });
   const indicator = h('span', null, '…');
   const drawerMask = h('div', { class: 'r-drawer-mask', onclick: () => toggleDrawer(false) });
-  const drawerList = h('div', { class: 'list' });
+  const drawerList = h('div', { class: 'list', onkeydown: (e) => {
+    if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.target.tagName !== 'BUTTON') return;
+    const target = {
+      ArrowDown: e.target.nextElementSibling, ArrowUp: e.target.previousElementSibling,
+      Home: drawerList.firstElementChild, End: drawerList.lastElementChild,
+    }[e.key];
+    if (target?.tagName !== 'BUTTON') return;
+    e.preventDefault();
+    target.focus();
+  } });
+  let directoryFailed = false;
+  const drawerSearch = h('input', {
+    class: 'input', type: 'search', placeholder: '章节名或序号', 'aria-label': '筛选章节',
+    oninput: () => renderDrawer(),
+    onkeydown: (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (!drawerSearch.value) toggleDrawer(false);
+        else { drawerSearch.value = ''; renderDrawer(); }
+      } else if (event.key === 'ArrowDown' || event.key === 'Enter') {
+        event.preventDefault();
+        drawerList.querySelector('button')?.focus();
+      }
+    },
+  });
+  const drawerTools = h('div', { class: 'r-drawer-tools', hidden: true },
+    drawerSearch, h('button', { class: 'btn', type: 'button', onclick: () => {
+      drawerSearch.value = '';
+      renderDrawer();
+      focusCurrentChapter();
+    } }, '当前'));
   const idSuffix = String(photoId).replace(/\W/g, '') || 'current';
   const drawerTitleId = `reader-drawer-title-${idSuffix}`;
   const drawerId = `reader-drawer-${idSuffix}`;
@@ -581,7 +612,7 @@ export function mountReader(root, photoId, query, options = {}) {
       h('h3', { id: drawerTitleId }, '章节目录'),
       drawerCloseBtn,
     ),
-    drawerList,
+    drawerTools, drawerList,
   );
   drawer.inert = true;
 
@@ -620,7 +651,7 @@ export function mountReader(root, photoId, query, options = {}) {
   }, icon('arrow-left', 20), fromFavorites ? h('span', null, '返回收藏') : null);
   const titleEl = h('div', { class: 'title' }, '加载中…');
   const drawerBtn = h('button', {
-    class: 'icon-btn', type: 'button', title: '章节目录', 'aria-label': '打开章节目录',
+    class: 'icon-btn', type: 'button', disabled: true, title: '章节目录', 'aria-label': '打开章节目录',
     'aria-controls': drawerId, 'aria-expanded': 'false', onclick: () => toggleDrawer(true),
   }, icon('list', 20));
   const readerTopbar = h('div', { id: toolbarId, class: 'r-topbar', 'aria-hidden': 'true' },
@@ -714,6 +745,9 @@ export function mountReader(root, photoId, query, options = {}) {
   });
   const brightnessLayer = h('div', { class: 'r-brightness-layer', 'aria-hidden': 'true' });
 
+  let slowTimer = null;
+  let nextChapterTimer = null;
+  let nextChapterWarmed = false;
   const container = h('div', { id: 'reader' },
     progress,
     readerTopbar,
@@ -723,7 +757,6 @@ export function mountReader(root, photoId, query, options = {}) {
     centerBtn,
     fabBtn,
     hint,
-    h('div', { class: 'r-loading', role: 'status' }, h('div', { class: 'spinner-sm' }), h('p', null, '正在获取章节图片…')),
     drawerMask, drawer,
     settingsUI.mask, settingsUI.panel,
     brightnessLayer,
@@ -977,7 +1010,7 @@ export function mountReader(root, photoId, query, options = {}) {
     } else {
       const changed = state.cur !== idx;
       state.cur = idx;
-      scrollSlots[idx]?.scrollIntoView({ block: 'start' });
+      if (scrollSlots[idx]) pages.scrollTop = scrollSlots[idx].offsetTop;
       if (changed) prefetchAround(idx);
       updateIndicator();
       saveHistory();
@@ -1131,14 +1164,14 @@ export function mountReader(root, photoId, query, options = {}) {
     if (on) {
       if (tutorialEl) dismissTutorial();
       if (settingsUI.isOpen()) toggleSettings(false);
+      drawerSearch.value = '';
+      renderDrawer();
       setToolbar(true);
       clearToolbarTimer();
       setReaderSurfaceInert(true);
       queueMicrotask(() => {
         if (state.destroyed || !drawer.classList.contains('on')) return;
-        const curBtn = drawerList.querySelector('.cur');
-        curBtn?.scrollIntoView?.({ block: 'center', behavior: 'auto' });
-        (curBtn || drawerCloseBtn).focus({ preventScroll: true });
+        focusCurrentChapter();
       });
     } else {
       setReaderSurfaceInert(false);
@@ -1146,11 +1179,14 @@ export function mountReader(root, photoId, query, options = {}) {
       if (shouldRestoreFocus) {
         drawerBtn.focus({ preventScroll: true });
       }
+      drawerList.replaceChildren();
     }
   }
 
   function setReaderSurfaceInert(on) {
     pages.inert = on;
+    const loading = container.querySelector('.r-loading');
+    if (loading) loading.inert = on;
     centerBtn.inert = on;
     fabBtn.inert = on;
     compareBtn.inert = on;
@@ -1169,14 +1205,15 @@ export function mountReader(root, photoId, query, options = {}) {
   function close() {
     if (state.destroyed) return;
     destroy();
-    if (state.aid && history.length > 1) history.back();
-    else location.hash = offline ? '#/downloads' : (state.aid ? `#/album/${state.aid}` : '#/');
+    backWithinApp(offline ? '#/downloads' : (state.aid ? `#/album/${state.aid}` : '#/'));
   }
 
   function destroy() {
     if (state.destroyed) return; // 路由清理与手动 close 可能双重触发
     flushHistory();
     state.destroyed = true;
+    clearTimeout(slowTimer);
+    clearTimeout(nextChapterTimer);
     settingsUI.destroy();
     sourceRefreshSeq++;
     imageController.abort();
@@ -1246,7 +1283,17 @@ export function mountReader(root, photoId, query, options = {}) {
   }
 
   /* ---------- 数据加载 ---------- */
+  const albumInfo = () => api.cachedAlbum(state.aid, signal).catch(() => null);
+
   async function init() {
+    const wait = h('div', { class: 'r-loading' },
+      h('div', { class: 'spinner-sm' }), h('p', { role: 'status' }, offline ? '正在打开离线章节…' : '正在获取章节图片…'));
+    container.append(wait);
+    slowTimer = setTimeout(() => {
+      if (state.destroyed || !wait.isConnected) return;
+      wait.append(h('button', { class: 'btn', type: 'button', onclick: close }, icon('arrow-left', 16), '取消并返回'));
+      offerOffline(wait);
+    }, 2000);
     if (offline) {
       try {
         const [album, chapter, chapters, images] = await Promise.all([
@@ -1255,6 +1302,7 @@ export function mountReader(root, photoId, query, options = {}) {
           listOfflineChapters(state.aid),
           listOfflineImages(state.aid, state.photoId, { includeBlob: false }),
         ]);
+        if (state.destroyed) return;
         if (!chapter || chapter.complete !== true) throw new Error('离线章节不存在或尚未下载完整');
         const expectedCount = Number(chapter.imageCount);
         if (!Number.isInteger(expectedCount) || expectedCount <= 0) throw new Error('离线章节页数无效，请重新下载');
@@ -1291,8 +1339,10 @@ export function mountReader(root, photoId, query, options = {}) {
           state.chapters.unshift({ id: state.photoId, name: chapter.name || '当前章节', sort: -1 });
           state.curChapterIdx = 0;
         }
+        drawerBtn.disabled = false;
         renderDrawer();
-        container.querySelector('.r-loading')?.remove();
+        clearTimeout(slowTimer);
+        wait.remove();
         syncReaderTitle();
         render();
       } catch (e) {
@@ -1300,20 +1350,15 @@ export function mountReader(root, photoId, query, options = {}) {
       }
       return;
     }
-    let albumPromise = state.aid
-      ? readerRequest(`/album?id=${encodeURIComponent(state.aid)}`).catch(() => null)
-      : null;
-    // 与章节/详情并行读取能力配置；翻译关闭时阅读器不应逐页发送 503 探测请求。
-    const translationConfigPromise = fetch('/api/config', {
-      credentials: 'same-origin', signal,
-    }).then((res) => (res.ok ? res.json() : null)).catch(() => null);
+    // 复用详情页同一身份/数据源下的有界快照，连续切章不重复拉取完整目录。
+    let albumPromise = state.aid ? albumInfo() : null;
     let data;
     const requestedShunt = ['1', '2', '3', '4'].includes(String(setting.shunt)) ? String(setting.shunt) : '1';
     try {
-      data = await readerRequest(`/chapter?id=${encodeURIComponent(state.photoId)}&shunt=${encodeURIComponent(requestedShunt)}`);
+      data = await readerRequest(`/chapter?id=${encodeURIComponent(state.photoId)}&shunt=${encodeURIComponent(requestedShunt)}&usage=reader`);
     } catch (e) {
       if (state.destroyed || signal.aborted || e.name === 'AbortError') return;
-      showFatal(e.message);
+      showFatal(e.message, e.status !== 401 && e.status !== 403);
       return;
     }
     if (state.destroyed) return;
@@ -1329,12 +1374,14 @@ export function mountReader(root, photoId, query, options = {}) {
     if (!state.aid && /^\d+$/.test(String(d.aid || ''))) {
       state.aid = String(d.aid);
       if (!albumPromise) {
-        albumPromise = readerRequest(`/album?id=${encodeURIComponent(state.aid)}`).catch(() => null);
+        albumPromise = albumInfo();
       }
     }
     activeImageShunt = requestedShunt;
 
-    // 首图不依赖翻译能力；配置晚于解码时，只补排仍在当前章节的原图。
+    // 旧服务缺少能力位时才回退 /config。首图不等待该请求。
+    const translationConfigPromise = typeof data.translation?.available === 'boolean'
+      ? Promise.resolve(data) : api.config(signal).catch(() => null);
     translationConfigPromise.then((config) => {
       if (state.destroyed || signal.aborted || !config) return;
       const available = config.translation?.available === true;
@@ -1352,13 +1399,19 @@ export function mountReader(root, photoId, query, options = {}) {
     });
 
     // 章节图片已就绪时立即挂载首屏；详情只负责标题、封面和章节抽屉，后台无损补齐，不再二次全量重建 DOM。
-    container.querySelector('.r-loading')?.remove();
+    clearTimeout(slowTimer);
+    wait.remove();
+    drawerBtn.disabled = false;
     titleEl.textContent = `章节 ${state.photoId}`;
     render();
     trackComic(data.analyticsProof, signal);
 
-    const album = albumPromise ? await albumPromise : null;
+    applyAlbum(albumPromise ? await albumPromise : null);
+  }
+
+  function applyAlbum(album) {
     if (state.destroyed) return;
+    directoryFailed = false;
     if (album && album.data && typeof album.data === 'object' && !Array.isArray(album.data)) {
       state.albumName = String(album.data.name || '');
       state.cover = imgSrc({
@@ -1381,13 +1434,12 @@ export function mountReader(root, photoId, query, options = {}) {
         state.chapters = [{ id: state.photoId, name: album.data.name || '全一话' }];
         state.curChapterIdx = 0;
       }
-      renderDrawer();
-    } else if (state.aid) {
+    } else {
+      directoryFailed = !!state.aid;
       state.chapters = [{ id: state.photoId, name: '当前章节' }];
       state.curChapterIdx = 0;
-      renderDrawer();
     }
-
+    renderDrawer();
     syncReaderTitle();
     updateIndicator();
     refreshScrollFooter();
@@ -1414,28 +1466,56 @@ export function mountReader(root, photoId, query, options = {}) {
     if (state.destroyed) return;
     flushRetiredObjectUrls();
     pages.replaceChildren();
-    if (!container.querySelector('.r-loading')) {
-      container.append(h('div', { class: 'r-loading', role: 'status' },
-        h('div', { class: 'spinner-sm' }), h('p', null, '正在重新获取章节图片…')));
-    }
     init();
   }
 
-  function showFatal(msg) {
+  async function offerOffline(host) {
+    if (offline || !state.aid) return;
+    const chapter = await getOfflineChapter(state.aid, state.photoId).catch(() => null);
+    if (!chapter?.complete || state.destroyed || !host.isConnected
+        || document.documentElement.dataset.appLocked === '1' || document.getElementById('app')?.inert) return;
+    host.append(h('button', { class: 'btn', type: 'button',
+      onclick: () => replaceRouteHash(`#/offline/${state.aid}/${state.photoId}`),
+    }, '离线阅读'));
+  }
+
+  function showFatal(msg, allowOffline = true) {
     if (state.destroyed) return;
+    clearTimeout(slowTimer);
     flushRetiredObjectUrls();
-    pages.replaceChildren(h('div', { style: 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px' },
-      h('div', { class: 'error-box' },
-        h('div', null, msg),
-        h('button', { class: 'btn', type: 'button', onclick: retryInit }, '重试'),
-      )));
+    const actions = h('div', { class: 'r-recovery' },
+      h('button', { class: 'btn', type: 'button', onclick: close }, '返回'),
+      h('button', { class: 'btn primary', type: 'button', onclick: retryInit }, '重试'));
+    pages.replaceChildren(h('div', { class: 'r-failure' }, h('div', { class: 'error-box' },
+      h('div', { role: 'alert' }, msg), actions)));
     container.querySelector('.r-loading')?.remove();
+    if (allowOffline) offerOffline(actions);
+  }
+
+  function focusCurrentChapter() {
+    const current = drawerList.querySelector('.cur');
+    (current || drawerCloseBtn).focus({ preventScroll: true });
   }
 
   function renderDrawer() {
-    drawerList.replaceChildren(
-      ...state.chapters.map((c, i) =>
-        h('button', {
+    if (!drawer.classList.contains('on')) return;
+    drawerTools.hidden = state.chapters.length <= 12;
+    const query = drawerSearch.value.trim().toLowerCase();
+    const rows = [];
+    if (directoryFailed) {
+      // 目录拉取失败不重启阅读器、不重取已显示的正文，也不改当前进度。
+      rows.push(h('button', { type: 'button', class: 'retry-directory', onclick: async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        button.textContent = '正在获取目录…';
+        applyAlbum(await albumInfo());
+        if (!state.destroyed && drawer.classList.contains('on')) focusCurrentChapter();
+      } }, '目录加载失败，点击重试'));
+    }
+    state.chapters.forEach((c, i) => {
+      const label = chapterLabel(c, i);
+      if (query && !label.toLowerCase().includes(query)) return;
+      rows.push(h('button', {
           type: 'button',
           class: i === state.curChapterIdx ? 'cur' : '',
           'aria-current': i === state.curChapterIdx ? 'true' : null,
@@ -1446,9 +1526,19 @@ export function mountReader(root, photoId, query, options = {}) {
               replaceRouteHash(chapterHref(c), { readerStart: 0 });
             }
           },
-        }, chapterLabel(c, i))
-      )
-    );
+        }, label));
+    });
+    if (!rows.length) rows.push(h('div', { class: 'empty', role: 'status' },
+      query ? '没有匹配的章节' : '正在加载目录…'));
+    drawerList.replaceChildren(...rows);
+    // scrollIntoView 会继续滚动有隐藏面板的阅读器根节点，关掉目录后顶栏仍在屏幕外。
+    // 只移动目录列表；用相对位置消除刘海、横竖屏和抽屉动画造成的偏移。
+    const current = !query && drawerList.querySelector('.cur');
+    if (current) {
+      const item = current.getBoundingClientRect();
+      const list = drawerList.getBoundingClientRect();
+      drawerList.scrollTop += item.top - list.top + (item.height - list.height) / 2;
+    } else drawerList.scrollTop = 0;
   }
 
   function chapterName(chapter, idx) {
@@ -1524,7 +1614,7 @@ export function mountReader(root, photoId, query, options = {}) {
     settingsUI.refresh();
     showHint(`正在切换到图片线路 ${shunt}…`);
     try {
-      const data = await readerRequest(`/chapter?id=${encodeURIComponent(state.photoId)}&shunt=${encodeURIComponent(shunt)}`);
+      const data = await readerRequest(`/chapter?id=${encodeURIComponent(state.photoId)}&shunt=${encodeURIComponent(shunt)}&usage=switch`);
       if (state.destroyed || seq !== sourceRefreshSeq) return;
       const next = data && data.data && typeof data.data === 'object' && !Array.isArray(data.data)
         ? data.data : {};
@@ -2351,6 +2441,7 @@ export function mountReader(root, photoId, query, options = {}) {
         ? { width: String(knownWidth), height: String(knownHeight) }
         : {}),
       onload: () => {
+        if (idx === state.cur) scheduleNextChapter();
         const beforeResize = captureScrollAnchor();
         backfillReaderImageDimensions({
           image, slot, index: idx, record: rec, state,
@@ -2395,6 +2486,7 @@ export function mountReader(root, photoId, query, options = {}) {
   }
 
   function updateIndicator() {
+    scheduleNextChapter();
     indicator.textContent = state.images.length ? `${state.cur + 1} / ${state.images.length}` : '…';
     const leftDelta = isRtlMode() ? 1 : -1;
     const rightDelta = -leftDelta;
@@ -2410,6 +2502,28 @@ export function mountReader(root, photoId, query, options = {}) {
     prevBtn.setAttribute('aria-label', prevBtn.title);
     nextBtn.setAttribute('aria-label', nextBtn.title);
     settingsUI.refresh();
+  }
+
+  // 只在最后两页、进度已过八成且当前图已就绪时预热一次下一章清单。
+  // 短暂停留、快速拖动及退出不抢占请求；不请求下一章图片，也不写入阅读记录。
+  function scheduleNextChapter() {
+    if (offline || state.destroyed || nextChapterWarmed) return;
+    const next = state.chapters[state.curChapterIdx + 1];
+    const total = state.images.length;
+    if (total < 3 || state.cur + 2 < total || state.cur + 1 < total * .8
+        || !state.decoded.has(state.cur) || state.curChapterIdx < 0 || !/^\d+$/.test(next?.id)) {
+      clearTimeout(nextChapterTimer);
+      nextChapterTimer = null;
+      return;
+    }
+    if (nextChapterTimer) return;
+    nextChapterTimer = setTimeout(() => {
+      nextChapterTimer = null;
+      if (state.destroyed || signal.aborted || !state.decoded.has(state.cur)
+          || state.chapters[state.curChapterIdx + 1] !== next) return;
+      nextChapterWarmed = true;
+      api.prefetchChapter(next.id, activeImageShunt, signal, { next: true }).catch(() => {});
+    }, 900);
   }
 
   function setProgress(value) {
@@ -2599,7 +2713,7 @@ export function mountReader(root, photoId, query, options = {}) {
     // 仍带有损坏检测和可重试错误态，而不是留下永久破图。
     for (const index of state.decoded.keys()) mountSlot(index);
 
-    scrollObserver = new IntersectionObserver((entries) => {
+    scrollObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
       if (state.destroyed || state.mode !== 'scroll') return;
       const current = state.cur;
       const observed = filterReaderPrefetchWindow(entries.filter((entry) => entry.isIntersecting)
@@ -2631,8 +2745,8 @@ export function mountReader(root, photoId, query, options = {}) {
           });
         });
       });
-    }, { root: pages, rootMargin: '1000px 0px' });
-    scrollSlots.forEach((s) => scrollObserver.observe(s));
+    }, { root: pages, rootMargin: '1000px 0px' }) : null;
+    if (scrollObserver) scrollSlots.forEach((s) => scrollObserver.observe(s));
 
     // 章节尾
     if (state.images.length) {
@@ -2666,14 +2780,15 @@ export function mountReader(root, photoId, query, options = {}) {
     if (offline) {
       return h('button', {
         class: 'btn r-footer-btn', type: 'button',
-        onclick: () => { location.hash = '#/downloads'; },
+        onclick: () => backWithinApp('#/downloads', { matchPath: true }),
       }, '返回下载中心');
     }
     if (fromFavorites) {
       return h('button', { class: 'btn primary', type: 'button', onclick: closeToFavorites }, '返回收藏');
     }
     return state.aid
-      ? h('button', { class: 'btn r-footer-btn', type: 'button', onclick: () => { replaceRouteHash(`#/album/${state.aid}`); } }, '返回详情')
+      ? h('button', { class: 'btn r-footer-btn', type: 'button',
+        onclick: () => backWithinApp(`#/album/${state.aid}`, { matchPath: true }) }, '返回详情')
       : null;
   }
 
@@ -2933,7 +3048,12 @@ export function mountReader(root, photoId, query, options = {}) {
       return;
     }
     if (container.classList.contains('toolbar-on')) return;
-    pages.scrollBy({ top: direction * pages.clientHeight * .86, behavior: 'smooth' });
+    scrollScreen(direction);
+  }
+
+  function scrollScreen(direction) {
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    pages.scrollBy({ top: direction * pages.clientHeight * .86, behavior: reduce ? 'auto' : 'smooth' });
     markReaderActivity();
   }
 
@@ -3026,6 +3146,14 @@ export function mountReader(root, photoId, query, options = {}) {
       } else if (e.key === '0' && setting.supportZoom !== false) {
         e.preventDefault(); resetZoom();
       }
+    } else if (state.mode === 'scroll') {
+      if (e.key === 'PageDown' || e.key === 'PageUp' || e.key === ' ') {
+        e.preventDefault(); scrollScreen(e.key === 'PageUp' ? -1 : 1);
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        pages.scrollTop = e.key === 'Home' ? 0 : pages.scrollHeight;
+        markReaderActivity();
+      }
     }
   };
   window.addEventListener('keydown', keyHandler);
@@ -3050,8 +3178,9 @@ export function mountReader(root, photoId, query, options = {}) {
       if (state.aid) {
         recordAlbumHistory({
           aid: state.aid,
-          name: state.albumName || currentChapterName() || `漫画 ${state.aid}`,
-          cover: state.cover,
+          // 详情超时或尚未完成时，保留本地已有名称和封面，不能以“当前章节”覆盖。
+          ...(state.albumName ? { name: state.albumName } : {}),
+          ...(state.cover ? { cover: state.cover } : {}),
           photoId: state.photoId,
           page: state.cur,
           total: state.images.length,
@@ -3095,21 +3224,18 @@ export function mountReader(root, photoId, query, options = {}) {
         : Math.max(0, Math.min(state.images.length - 1, Number.parseInt(requestedPage, 10) || 0));
       return { page, pageOffset: 0, explicit: true };
     }
+    const valid = (rec) => {
+      const page = Number(rec?.page);
+      if (!Number.isSafeInteger(page) || page < 0 || page >= state.images.length) return null;
+      return { page, pageOffset: Math.max(0, Math.min(1, Number(rec.pageOffset) || 0)) };
+    };
     try {
       const all = JSON.parse(localStorage.getItem('jmw_reader_progress') || '{}') || {};
-      const rec = all[progressKey()] || (state.aid ? all[`chapter:${state.photoId}`] : null);
-      if (rec && Number(rec.page) >= 0 && Number(rec.page) < state.images.length) return rec;
+      const rec = valid(all[progressKey()] || (state.aid ? all[`chapter:${state.photoId}`] : null));
+      if (rec) return rec;
     } catch (_) {}
     if (!state.aid) return null;
-    let list;
-    try {
-      list = JSON.parse(localStorage.getItem('jmw_local_history') || '[]');
-    } catch (_) {
-      return null;
-    }
-    const rec = list.find((it) => String(it.aid) === String(state.aid) && String(it.photoId) === String(state.photoId));
-    if (rec && Number(rec.page) >= 0 && Number(rec.page) < state.images.length) return rec;
-    return null;
+    return valid(getLocalHistory().find(it => String(it.aid) === state.aid && String(it.photoId) === state.photoId));
   }
 
   let firstRender = true;

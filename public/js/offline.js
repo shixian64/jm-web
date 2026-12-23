@@ -32,7 +32,16 @@ function transactionDone(tx) {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB 事务失败'));
+    tx.onerror = (event) => {
+      // WebKit 的请求错误会先冒泡，此时 tx.error 可能仍为空。保留配额错误；
+      // 若当前窗口根本不能写 Blob，不要把每张图都当成网络故障继续下载。
+      const error = event?.target?.error || tx.error;
+      if (error?.name === 'UnknownError' && /blob/i.test(error.message)) {
+        const blocked = new Error('此窗口无法保存离线图片，请使用普通窗口并允许网站存储后重试');
+        blocked.name = 'OfflineBlobStorageError';
+        reject(blocked);
+      } else reject(error || new Error('IndexedDB 事务失败'));
+    };
   });
 }
 
@@ -723,11 +732,12 @@ export async function precacheOfflineShell() {
   return true;
 }
 
-function ensureReaderStyles() {
+export function ensureOfflineStyles() {
   if (document.querySelector('link[data-jmw-offline-style]')) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
-  link.href = '/css/offline.css';
+  link.href = typeof import.meta.resolve === 'function'
+    ? import.meta.resolve('/css/offline.css') : '/css/offline.css';
   link.dataset.jmwOfflineStyle = '1';
   document.head.append(link);
 }
@@ -753,7 +763,7 @@ export function mountOfflineReader(root, aid, photoId, options = {}) {
   if (!root || !root.appendChild) throw new TypeError('mountOfflineReader 需要 DOM 根节点');
   aid = normalizeId(aid, 'aid');
   photoId = normalizeId(photoId, 'photoId');
-  ensureReaderStyles();
+  ensureOfflineStyles();
 
   const state = {
     aid, photoId,

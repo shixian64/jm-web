@@ -22,12 +22,37 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     const cache = createApiCache(8);
     let calls = 0;
     const loader = async () => { calls++; await tick(); return { v: calls }; };
-    const [a, b] = await Promise.all([cache.get('k', 1000, loader), cache.get('k', 1000, loader)]);
+    const traces = [{}, {}, {}];
+    const [a, b] = await Promise.all(traces.slice(0, 2).map(trace => cache.get('k', 1000, loader, { trace })));
     assert.equal(calls, 1);
     assert.equal(a, b);
     now += 500;
-    assert.deepEqual(await cache.get('k', 1000, loader), { v: 1 });
+    assert.deepEqual(await cache.get('k', 1000, loader, { trace: traces[2] }), { v: 1 });
+    assert.deepEqual(traces.map(trace => trace.cache), ['miss', 'shared', 'hit']);
     assert.equal(calls, 1);
+  }
+
+  // 明确刷新目录：不等三分钟过期，合并并发且保留失败前的可用版本。
+  {
+    const cache = createApiCache(8);
+    let calls = 0;
+    const manual = { maxAgeMs: 30_000 };
+    const read = (options) => cache.get('album', 180_000, async () => {
+      const revision = ++calls;
+      await tick();
+      return revision;
+    }, options);
+    assert.equal(await read(), 1);
+    now += 29_999;
+    assert.equal(await read(manual), 1);
+    now++;
+    const pending = Promise.all([read(manual), read(manual)]);
+    assert.equal(await read(), 1, '普通读取不被重验阻塞');
+    assert.deepEqual(await pending, [2, 2]);
+    assert.equal(calls, 2);
+    now += 31_000;
+    await assert.rejects(cache.get('album', 180_000, async () => { throw new Error('offline'); }, manual), /offline/);
+    assert.equal(await read(), 2);
   }
 
   // 2. stale-while-revalidate：过期但在 stale 窗口内立即返回旧值，后台刷新一次。
@@ -37,7 +62,9 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     const loader = async () => { calls++; await tick(); return { v: calls }; };
     await cache.get('k', 1000, loader, { staleMs: 10_000 });
     now += 2000;
-    const stale = await cache.get('k', 1000, loader, { staleMs: 10_000 });
+    const trace = {};
+    const stale = await cache.get('k', 1000, loader, { staleMs: 10_000, trace });
+    assert.equal(trace.cache, 'stale');
     assert.deepEqual(stale, { v: 1 }, 'stale value returned without waiting');
     assert.equal(calls, 2, 'background refresh started');
     // 刷新进行中再次请求：仍返回旧值，不重复发起上游请求。
