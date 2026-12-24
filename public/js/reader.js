@@ -55,7 +55,8 @@ export async function fetchReaderImageResponse(url, options = {}) {
   }
 }
 
-// 直连 CDN：单张总时限（含响应体）。慢网下超时后仍可回退代理，不会卡死当前页。
+// 直连无响应头时尽早交给代理；已经开始传输的大图仍享有完整总预算。
+const DIRECT_HEADERS_TIMEOUT_MS = 4500;
 const DIRECT_IMAGE_TIMEOUT_MS = 15000;
 // 连续直连失败达到阈值后，本页面会话在冷却期内全部改走代理，避免每张图都先等一次失败。
 const DIRECT_IMAGE_FAILURE_LIMIT = 2;
@@ -87,13 +88,15 @@ async function directImageBlob(url, signal, priority) {
   const controller = new AbortController();
   const onAbort = () => controller.abort(signal.reason);
   signal?.addEventListener('abort', onAbort, { once: true });
+  const headersTimer = setTimeout(() => controller.abort(new DOMException('图片直连无响应', 'TimeoutError')), DIRECT_HEADERS_TIMEOUT_MS);
   const timer = setTimeout(() => controller.abort(new DOMException('图片直连超时', 'TimeoutError')), DIRECT_IMAGE_TIMEOUT_MS);
   try {
     // 不带 Cookie 与 Referer：CDN 允许任意来源（ACAO: *），也不需要知道本站地址。
     const response = await fetch(url, {
-      method: 'GET', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer',
+      method: 'GET', mode: 'cors', redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
       priority, signal: controller.signal,
     });
+    clearTimeout(headersTimer);
     if (!response.ok || !SAFE_IMAGE_MIME.has(imageMimeOf(response.headers?.get('content-type')))) {
       try { await response.body?.cancel(); } catch (_) {}
       return null;
@@ -102,6 +105,7 @@ async function directImageBlob(url, signal, priority) {
     if (!(blob instanceof Blob) || !blob.size || !SAFE_IMAGE_MIME.has(imageMimeOf(blob.type))) return null;
     return blob;
   } finally {
+    clearTimeout(headersTimer);
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
@@ -167,13 +171,74 @@ export function blobByteSize(value) {
 }
 
 export function recommendedDecodeConcurrency({ deviceMemory, memoryOptimized = false, configured = 2 } = {}) {
-  if (memoryOptimized === true) return Math.max(1, Math.min(4, Number(configured) || 2));
+  if (memoryOptimized === true) return Math.max(1, Math.min(4, Math.trunc(Number(configured) || 2)));
   const dm = Number(deviceMemory);
   if (Number.isFinite(dm) && dm > 0) {
     if (dm <= 1) return 1;
     if (dm <= 2) return 2;
   }
   return 3;
+}
+
+// 槽位覆盖从取图到解码的完整周期。翻页时提升已排队的当前页，移除窗口外
+// 的请求；已取消但还没退出的解码仍计入上限，避免快速滑动时堆积 Canvas。
+export function createReaderDecodeQueue(limit, current) {
+  const jobs = new Map();
+  let running = 0;
+
+  async function launch(job) {
+    const { index, controller } = job;
+    running++;
+    try {
+      const value = await job.work(controller.signal);
+      job.resolve(controller.signal.aborted ? null : value);
+    } catch (error) {
+      if (controller.signal.aborted) job.resolve(null);
+      else job.reject(error);
+    } finally {
+      if (jobs.get(index) === job) jobs.delete(index);
+      running--;
+      pump();
+    }
+  }
+
+  function pump() {
+    while (running < limit()) {
+      let next = jobs.get(current());
+      if (!next || next.controller) {
+        next = null;
+        for (const job of jobs.values()) {
+          if (!job.controller) { next = job; break; }
+        }
+      }
+      if (!next) return;
+      next.controller = new AbortController();
+      void launch(next);
+    }
+  }
+
+  function retain(start, end) {
+    for (const [index, job] of jobs) {
+      if (index >= start && index <= end) continue;
+      jobs.delete(index);
+      if (job.controller) job.controller.abort();
+      else job.resolve(null);
+    }
+  }
+
+  return {
+    run(index, work) {
+      const existing = jobs.get(index);
+      if (existing) return existing.promise;
+      const job = { index, work, controller: null };
+      job.promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      jobs.set(index, job);
+      pump();
+      return job.promise;
+    },
+    retain,
+    clear() { retain(1, 0); },
+  };
 }
 
 const TRANSLATION_CACHE_TAG = 'fast-t2s-ppocrv5-v8';
@@ -448,7 +513,7 @@ export function mountReader(root, photoId, query, options = {}) {
     peekingOriginal: false,
   };
 
-  const decodeQueue = new Map(); // idx -> 进行中的解码 Promise（并发去重 + 复用）
+  const decodeQueue = createReaderDecodeQueue(decodeConcurrency, () => state.cur);
   const retiredObjectUrls = new Set();
   const warmedTranslationPages = new Set();
   const warmingTranslationPages = new Map(); // page index -> owner for this speculative attempt
@@ -466,7 +531,6 @@ export function mountReader(root, photoId, query, options = {}) {
   let imageController = new AbortController();
   let imageGeneration = 0;
   let imageSourceVersion = 0;
-  let activeDecodes = 0;
   let prefetchSequence = 0;
   let sourceRefreshSeq = 0;
   let sourceRefreshPending = false;
@@ -2185,21 +2249,19 @@ export function mountReader(root, photoId, query, options = {}) {
   /** 同一页的并发请求共享同一个解码 Promise；完成后从队列移除 */
   function ensureDecoded(idx) {
     if (state.destroyed || signal.aborted) return Promise.resolve(null);
+    // 翻页模式先等当前页，再进入 prefetchAround；不能等当前页解码完才取消旧请求。
+    if (idx === state.cur) {
+      const n = prefetchRadius();
+      decodeQueue.retain(idx - n, idx + n);
+    }
     const cached = state.decoded.get(idx);
     if (cached && cached.generation === imageGeneration && cached.sourceVersion === imageSourceVersion) {
       return Promise.resolve(cached);
     }
-    if (decodeQueue.has(idx)) return decodeQueue.get(idx);
     const generation = imageGeneration;
     const sourceVersion = imageSourceVersion;
-    const imageSignal = imageController.signal;
-    let p;
-    p = doDecode(idx, generation, sourceVersion, imageSignal).finally(() => {
-      // 换线路后同一页可能已有新 Promise，旧任务结束时不能误删新任务。
-      if (decodeQueue.get(idx) === p) decodeQueue.delete(idx);
-    });
-    decodeQueue.set(idx, p);
-    return p;
+    const pipelineSignal = imageController.signal;
+    return decodeQueue.run(idx, (taskSignal) => doDecode(idx, generation, sourceVersion, taskSignal, pipelineSignal));
   }
 
   function retireSingleUrl(objectUrl) {
@@ -2218,21 +2280,13 @@ export function mountReader(root, photoId, query, options = {}) {
     if (rec.origUrl && rec.origUrl !== rec.url) retireSingleUrl(rec.origUrl);
   }
 
-  async function doDecode(idx, generation, sourceVersion, imageSignal) {
-    let acquired = false;
+  async function doDecode(idx, generation, sourceVersion, imageSignal, pipelineSignal) {
     try {
       assertImageActive(generation, imageSignal);
-      // 限制完整的“取图 + 解扰/校验”任务，而不只是 Canvas 解扰阶段。
-      // 否则一次预取可同时发出二十余个图片请求，挤满服务端图片代理槽位。
-      while (activeDecodes >= decodeConcurrency()) {
-        await waitForDecodeSlot(generation, imageSignal);
-        assertImageActive(generation, imageSignal);
-      }
-      activeDecodes++;
-      acquired = true;
       const img = state.images[idx];
       // 原图统一走 raws LRU：解扰页重看时也能复用已下载的 blob
       const blob = await getRawBlob(idx, generation, imageSignal);
+      assertImageActive(generation, imageSignal);
       let displayBlob = blob;
       if (!isRaw(idx)) {
         const decoded = await decodeFromBlob(
@@ -2264,7 +2318,8 @@ export function mountReader(root, photoId, query, options = {}) {
       retireDecoded(state.decoded.get(idx));
       state.decoded.set(idx, rec);
       decodedBaseBlobs.set(idx, displayBlob);
-      enqueuePageTranslation(idx, displayBlob, generation, sourceVersion, imageSignal);
+      // 翻译可能晚于槽位释放，仍由整条图片流水线的生命周期控制。
+      enqueuePageTranslation(idx, displayBlob, generation, sourceVersion, pipelineSignal);
       // 原图不为获取尺寸而预先完整解码；由最终挂载的 <img> 在 onload 后回填。
       // raws LRU 重用时保留先前已验证的尺寸，避免占位比例再次跳动。
       return rec;
@@ -2272,29 +2327,7 @@ export function mountReader(root, photoId, query, options = {}) {
       if (!state.destroyed && !signal.aborted && !imageSignal.aborted
           && generation === imageGeneration && e.name !== 'AbortError') markError(idx, e.message);
       return null;
-    } finally {
-      if (acquired) activeDecodes--;
     }
-  }
-
-  function waitForDecodeSlot(generation, imageSignal) {
-    if (signal.aborted || imageSignal.aborted || generation !== imageGeneration) return Promise.reject(abortError());
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(done, 60);
-      const onAbort = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        imageSignal.removeEventListener('abort', onAbort);
-        reject(abortError());
-      };
-      function done() {
-        signal.removeEventListener('abort', onAbort);
-        imageSignal.removeEventListener('abort', onAbort);
-        resolve();
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-      imageSignal.addEventListener('abort', onAbort, { once: true });
-    });
   }
 
   function decodeConcurrency() {
@@ -2544,9 +2577,13 @@ export function mountReader(root, photoId, query, options = {}) {
     }, 2200);
   }
 
+  function prefetchRadius() {
+    return Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+  }
+
   function prefetchAround(idx) {
     if (state.destroyed || signal.aborted) return;
-    const n = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+    const n = prefetchRadius();
     const start = Math.max(0, idx - n);
     const end = Math.min(state.images.length - 1, idx + n);
     const order = readerPrefetchOrder(idx, state.images.length, n);
@@ -2673,9 +2710,8 @@ export function mountReader(root, photoId, query, options = {}) {
   }
 
   function evictLatePrefetchResult(idx, rec) {
-    // 已经发出的 fetch 无法可靠撤销而不影响同页复用；迟到结果仅在落到当前严格
-    // 窗口之外时回收。仍在 [cur-n, cur+n] 内的结果可供新窗口直接复用。
-    const radius = Math.max(1, Math.min(12, Math.trunc(Number(setting.prefetchCount) || 3)));
+    // 取消和完成可能同时发生；仅回收窗口外的旧结果，仍在窗口内的可继续复用。
+    const radius = prefetchRadius();
     if (idx < state.cur - radius || idx > state.cur + radius) evictDecoded(idx, rec);
   }
 

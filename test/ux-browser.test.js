@@ -22,6 +22,7 @@ async function fixtureServer(state, {
   const fileIndex = path.join(publicDir, 'index.html');
   const index = await staticAssets({ publicDir }).loadIndex(fileIndex, await fs.promises.stat(fileIndex));
   const { imports } = JSON.parse(/<script type="importmap">(.+?)<\/script>/.exec(index.body.toString())[1]);
+  state.imports = imports;
   const csp = "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; "
     + "script-src 'self' " + index.inlineScriptHashes.join(' ');
   return http.createServer((req, res) => {

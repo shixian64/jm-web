@@ -9,19 +9,26 @@ const { fixtureServer, seedLibrary } = require('./ux-browser.test');
 
 async function run(chromium, previousRoot) {
   assert(previousRoot, '请指定旧版本测试目录');
-  const old = await fixtureServer({}, {
+  const before = {};
+  const after = {};
+  const old = await fixtureServer(before, {
     // 先在直连源站的 no-cache 规则下安装旧版外壳，升级阶段切换到公网 no-store 规则。
     bareCacheControl: 'no-cache',
     publicDir: path.resolve(previousRoot, 'public'),
     staticAssets: require(path.resolve(previousRoot, 'lib/static-assets.js')).createStaticAssets,
   });
-  const next = await fixtureServer({});
+  const next = await fixtureServer(after);
+  // 未变的 CSS 会直接命中浏览器 immutable 缓存，无法模拟网络故障。
+  // 选本次变化的版本化资源；仅 SW 变化时使用每次 reload 的清单。
+  const faultUrl = Object.entries(after.imports)
+    .find(([key, url]) => /\.(?:css|js)$/.test(key) && url !== before.imports[key])?.[1] || '/manifest.webmanifest';
   let phase = 'old';
   let broken = 0;
   const server = http.createServer((req, res) => {
-    if (phase === 'broken' && req.url.startsWith('/css/offline.css?v=')) {
+    if (phase === 'broken' && req.url === faultUrl) {
       broken++;
-      res.writeHead(200, { 'Content-Type': 'text/css', 'Cache-Control': 'no-store' });
+      const type = faultUrl.includes('.js?') ? 'text/javascript' : faultUrl.includes('.css?') ? 'text/css' : 'application/manifest+json';
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
       return res.end('/* wrong release */');
     }
     (phase === 'old' ? old : next).emit('request', req, res);

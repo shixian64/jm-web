@@ -53,7 +53,8 @@ function createFixture() {
         if (!state.legacy && query.has('prefetch') && query.has('minimal')) { value = { code: 200 }; break; }
         if (!state.legacy) value.translation = { available: false };
         value.data = {
-          aid: state.chapterAid || '100', images: [1, 2, 3].map(n => ({ url: 'https://example.invalid/media/' + n + '.png' })),
+          aid: state.chapterAid || '100',
+          images: Array.from({ length: state.imageCount || 3 }, (_, n) => ({ url: 'https://example.invalid/media/' + (n + 1) + '.png' })),
         };
         break;
       case 'categories': value.data = { categories: categories.map((name, i) => ({ id: i, name, type: 'slug', slug: 'cat' + i })) }; break;
@@ -466,6 +467,55 @@ async function checkLazyRoute({ createTab, origin }) {
   console.log('慢模块退出、迟到响应隔离与再次打开通过');
 }
 
+async function checkInterruptedPrefetch({ origin, state, createTab }) {
+  const tab = await createTab();
+  state.imageCount = 30;
+  try {
+    await tab.goto(origin + '/#/category');
+    await tab.locator('.category-grid').waitFor();
+    await tab.evaluate(() => {
+      const prefs = JSON.parse(localStorage.getItem('jmw_setting'));
+      localStorage.setItem('jmw_setting', JSON.stringify({
+        ...prefs, imageDirect: 'off', readMemoryOptEnabled: true, readDecodeConcurrency: 1, prefetchCount: 5,
+      }));
+    });
+    await tab.reload();
+    await tab.locator('.category-grid').waitFor();
+    await tab.evaluate(() => {
+      const request = window.fetch.bind(window);
+      const events = window.imageEvents = [];
+      window.fetch = (input, options) => {
+        const page = Number(new URL(input, location.href).searchParams.get('u')?.match(/\/media\/(\d+)\.png$/)?.[1]);
+        if (page) events.push('start:' + page);
+        if (page !== 2 && page !== 29) return request(input, options);
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => {
+            events.push('abort:' + page);
+            reject(new DOMException('cancelled', 'AbortError'));
+          }, { once: true });
+        });
+      };
+    });
+    await tab.goto(origin + '/#/read/7004?aid=850');
+    await tab.waitForFunction(() => window.imageEvents.includes('start:2') && document.querySelector('.pages img')?.naturalWidth === 100);
+    await tab.keyboard.press('s');
+    await tab.locator('input[aria-label="跳转页码"]').evaluate(el => {
+      el.value = '30';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await tab.waitForFunction(() => document.querySelector('.r-center')?.textContent === '30 / 30'
+      && document.querySelector('.pages img')?.naturalWidth === 100 && window.imageEvents.includes('start:29'));
+    await tab.goto(origin + '/#/category');
+    await tab.locator('.category-grid').waitFor();
+    assert.deepEqual(await tab.evaluate(() => window.imageEvents),
+      ['start:1', 'start:2', 'abort:2', 'start:30', 'start:29', 'abort:29']);
+    console.log('单槽慢预取：跳页和离开时取消旧图，当前页优先，无残余排队请求');
+  } finally {
+    delete state.imageCount;
+    await tab.context().close();
+  }
+}
+
 async function checkScrollReader({ origin, state, createTab }) {
   const tab = await createTab();
   await tab.goto(origin + '/#/category');
@@ -722,6 +772,7 @@ async function run(engine) {
     await checkPaging(site);
     await checkNavigation(site);
     await checkLazyRoute(site);
+    await checkInterruptedPrefetch(site);
     await checkScrollReader(site);
     await checkHistory(site);
     await checkAccess(site);

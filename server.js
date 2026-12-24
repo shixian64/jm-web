@@ -117,6 +117,9 @@ const IMAGE_QUEUE_TIMEOUT = Math.min(
 const IMAGE_DRAIN_TIMEOUT = 15000;
 const IMAGE_STREAM_IDLE_TIMEOUT = 10000;
 const IMAGE_PATH_TOTAL_TIMEOUT = 30000;
+const IMAGE_FIRST_CHUNK_TIMEOUT = 8000;
+const IMAGE_FIRST_CHUNK_WITH_BACKUP = 4500;
+const IMAGE_BACKUP_FRESH_MS = 5 * 60_000;
 // 单张图片最多尝试的线路数与“资源本身被拒绝”的停止阈值。生产 7 天日志里
 // 成功请求最多换线 3 次（第 4 条线路），换线 6 次以上的请求全部失败，
 // 却各自占用图片槽位 11-14 秒。
@@ -1391,12 +1394,12 @@ async function fetchImageResponse(urlStr, timeoutMs, dnsLookup, clientSignal, tr
 }
 
 async function rasterResponseInfo(response) {
+  if (!response.body) throw taggedImageError('上游图片响应为空', 502, 'upstream_body');
   const mime = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
   if (!SAFE_RASTER_MIME.has(mime)) {
     await cancelBody(response);
     throw taggedImageError(`上游返回了非安全栅格图片类型：${mime || '未知'}`, 415, 'mime');
   }
-  if (!response.body) throw taggedImageError('上游图片响应为空', 502, 'upstream_body');
   const lengthHeader = response.headers.get('content-length');
   const declared = lengthHeader === null ? NaN : Number(lengthHeader);
   if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
@@ -1482,6 +1485,7 @@ async function sendUpstreamImage(
 ) {
   const { mime } = await rasterResponseInfo(response);
   const reader = response.body.getReader();
+  const trace = imageTrace(res);
   let total = 0;
   let cacheable = !!(cacheKey && MAX_IMAGE_CACHE_BYTES > 0 && MAX_IMAGE_CACHE_ENTRY_BYTES > 0);
   const cacheChunks = [];
@@ -1491,7 +1495,6 @@ async function sendUpstreamImage(
   let clientClosed = res.destroyed || isClientDisconnectError(requestSignal && requestSignal.reason);
   const onClose = () => {
     if (res.writableEnded) return;
-    const trace = imageTrace(res);
     if (trace && trace.server_aborted) return;
     clientClosed = true;
     if (trace) trace.client_aborted = true;
@@ -1500,7 +1503,6 @@ async function sendUpstreamImage(
   const onAbort = () => {
     if (isClientDisconnectError(requestSignal.reason)) {
       clientClosed = true;
-      const trace = imageTrace(res);
       if (trace && !trace.server_aborted) trace.client_aborted = true;
     }
     reader.cancel().catch(() => {});
@@ -1513,16 +1515,17 @@ async function sendUpstreamImage(
     const budgetMs = deadlineAt > 0 && chunkTimeoutMs > 0
       ? Math.max(1, Math.min(chunkTimeoutMs, deadlineAt - now))
       : (chunkTimeoutMs > 0 ? chunkTimeoutMs : (deadlineAt > 0 ? Math.max(1, deadlineAt - now) : 0));
-    if (!budgetMs) return reader.read();
     let timer;
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(taggedImageError('读取上游图片超时', 504, 'timeout')), budgetMs);
-      timer.unref?.();
-    });
     try {
+      if (!budgetMs) return await reader.read();
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(taggedImageError('读取上游图片超时', 504, 'timeout')), budgetMs);
+        timer.unref?.();
+      });
       return await Promise.race([reader.read(), timeoutPromise]);
     } finally {
       clearTimeout(timer);
+      addImageTraceDuration(trace, 'read_ms', now);
     }
   };
   res.once('close', onClose);
@@ -1535,19 +1538,18 @@ async function sendUpstreamImage(
     }
     throwIfAborted(requestSignal);
     // 先读一块：如果上游在任何字节前就失败，仍能返回结构化 502/换线。
-    let part = await reader.read();
-    throwIfAborted(requestSignal);
-    if (clientClosed) return;
-    if (!part.done) {
-      total += part.value.byteLength;
-      const trace = imageTrace(res);
-      if (trace) trace.bytes = total;
-      if (total > MAX_IMAGE_BYTES) {
-        await reader.cancel();
-        throw taggedImageError(`图片超过 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)} MiB 上限`, 413, 'too_large');
-      }
+    let part;
+    do {
+      part = await readChunkWithBudget();
+      throwIfAborted(requestSignal);
+      if (clientClosed) return;
+      if (part.done) throw taggedImageError('上游图片响应为空', 502, 'upstream_body');
+    } while (!part.value.byteLength);
+    total = part.value.byteLength;
+    if (total > MAX_IMAGE_BYTES) {
+      throw taggedImageError(`图片超过 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)} MiB 上限`, 413, 'too_large');
     }
-    // 首包与首块数据已到达：解除连接/首包 8s 定时器，后续流式正文改按每块空闲超时与总预算控制。
+    // 收到非空首块即解除首包定时器；不要让快速换线预算截断正常的大图。
     if (streamOptions && typeof streamOptions.onFirstChunk === 'function') {
       streamOptions.onFirstChunk();
     }
@@ -1561,7 +1563,6 @@ async function sendUpstreamImage(
 
     while (!part.done) {
       const chunk = Buffer.from(part.value);
-      const trace = imageTrace(res);
       if (trace) trace.bytes = total;
       if (cacheable) {
         cacheTotal += chunk.length;
@@ -1573,14 +1574,23 @@ async function sendUpstreamImage(
           cacheTotal = 0;
         }
       }
-      if (!res.write(chunk)) await waitForDrain(res, requestSignal, drainTimeoutMs);
+      if (!res.write(chunk)) {
+        const draining = Date.now();
+        try {
+          const budget = deadlineAt ? Math.min(drainTimeoutMs, Math.max(1, deadlineAt - draining)) : drainTimeoutMs;
+          await waitForDrain(res, requestSignal, budget);
+        } catch (error) {
+          if (clientClosed || requestSignal?.aborted) throw error;
+          throw taggedImageError('客户端读取图片超时或写入失败', 504, 'downstream', { cause: error });
+        } finally {
+          addImageTraceDuration(trace, 'drain_ms', draining);
+        }
+      }
       part = await readChunkWithBudget();
       throwIfAborted(requestSignal);
       if (clientClosed) return;
       if (!part.done) {
         total += part.value.byteLength;
-        const trace = imageTrace(res);
-        if (trace) trace.bytes = total;
         if (total > MAX_IMAGE_BYTES) {
           await reader.cancel();
           throw taggedImageError(`图片超过 ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)} MiB 上限`, 413, 'too_large');
@@ -1599,7 +1609,8 @@ async function sendUpstreamImage(
     if (e instanceof ApiError) throw e;
     // 保留底层错误类型供调用方区分（HTTP 层会统一脱敏）；不直接把该
     // message 写入图片完成日志或返回浏览器。
-    throw taggedImageError(`读取上游图片失败：${e.message || '响应流异常'}`, 502, 'body', { cause: e });
+    throw taggedImageError(`读取上游图片失败：${e.message || '响应流异常'}`, 502,
+      res.headersSent ? 'body' : 'upstream_body', { cause: e });
   } finally {
     res.off('close', onClose);
     if (requestSignal) requestSignal.removeEventListener('abort', onAbort);
@@ -1624,7 +1635,7 @@ const imageHostHealth = new Map();
 // 跨请求记录线路质量，优先选择近期低延迟且成功率高的图片域名。
 const imageHostStats = new Map();
 const TRANSIENT_IMAGE_FAILURES = new Set([
-  'dns', 'connect', 'tls', 'timeout', 'network', 'http_retryable', 'http_429', 'http_5xx',
+  'dns', 'connect', 'tls', 'timeout', 'network', 'upstream_body', 'http_retryable', 'http_429', 'http_5xx',
 ]);
 
 function underlyingErrorCode(error) {
@@ -1712,7 +1723,7 @@ function clearImageHostHealth() {
   imageHostStats.clear();
 }
 
-function noteImageHostResult(host, durationMs, success) {
+function noteImageHostResult(host, durationMs, success, now = Date.now()) {
   const normalized = normalizedImageHost(host);
   if (!normalized) return;
   const previous = imageHostStats.get(normalized) || { latency: 1000, failures: 0, samples: 0 };
@@ -1721,7 +1732,11 @@ function noteImageHostResult(host, durationMs, success) {
   const latency = previous.samples ? previous.latency * 0.7 + duration * 0.3 : duration;
   const failures = Math.max(0, Math.min(1, previous.failures * 0.7 + (success ? 0 : 1) * 0.3));
   imageHostStats.delete(normalized);
-  imageHostStats.set(normalized, { latency, failures, samples });
+  imageHostStats.set(normalized, {
+    latency, failures, samples,
+    lastSuccess: success ? now : 0,
+    previousSuccess: success ? previous.lastSuccess || 0 : 0,
+  });
   while (imageHostStats.size > IMAGE_HOST_HEALTH_LIMIT) {
     imageHostStats.delete(imageHostStats.keys().next().value);
   }
@@ -1734,21 +1749,27 @@ function imageHostScore(host) {
   return stat.latency * (1 + stat.failures * 8);
 }
 
-function orderImageHosts(hosts) {
-  const list = Array.isArray(hosts) ? hosts.slice() : [];
-  return list.map((host, index) => ({ host, index, score: imageHostScore(host) }))
-    .sort((a, b) => {
-      if (a.score === null && b.score === null) return a.index - b.index;
-      if (a.score === null) return 1;
-      if (b.score === null) return -1;
-      return a.score - b.score || a.index - b.index;
-    }).map((row) => row.host);
+function imageRouteDuration(elapsedMs, drainMs) {
+  return Math.max(1, elapsedMs - (drainMs || 0));
+}
+
+// 不并发抢跑，也不提前截断唯一线路。只在还有近期实测快速的健康备线时
+// 缩短首次等待，后续各跳仍受总预算、白名单、熔断与最大次数约束。
+function imageAttemptBudget(candidates, host, attempts, remaining, now = Date.now()) {
+  const backup = attempts === 1 && candidates.some((target) => {
+    const other = target.origin || target;
+    if (other === host || imageHostHealth.has(other)) return false;
+    const stats = imageHostStats.get(other);
+    return stats?.previousSuccess > 0 && stats.previousSuccess > now - IMAGE_BACKUP_FRESH_MS
+      && imageHostScore(other) < 2500;
+  });
+  return Math.min(remaining, backup ? IMAGE_FIRST_CHUNK_WITH_BACKUP : IMAGE_FIRST_CHUNK_TIMEOUT);
 }
 
 function orderImageCandidates(candidates) {
   const list = Array.isArray(candidates) ? candidates.slice() : [];
   return list.map((target, index) => ({
-    target, index, score: imageHostScore(target && target.origin),
+    target, index, score: imageHostScore(target?.origin || target),
   })).sort((a, b) => {
     if (a.score === null && b.score === null) return a.index - b.index;
     if (a.score === null) return 1;
@@ -1828,7 +1849,8 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
   let lastError = null;
   let lastStatus = 502;
   try {
-    for (const target of imageUrlCandidates(urlStr)) {
+    const candidates = imageUrlCandidates(urlStr);
+    for (const target of candidates) {
       if ((clientSignal && clientSignal.aborted) || res.destroyed) return;
       if (attempts >= MAX_IMAGE_HOST_ATTEMPTS || definitiveFailures >= IMAGE_DEFINITIVE_FAILURE_LIMIT) break;
       const host = target.origin;
@@ -1848,10 +1870,10 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
       let hostHealthy = false;
       try {
         fetched = await fetchImageResponse(
-          target, Math.min(8000, remaining), undefined, clientSignal, trace,
+          target, imageAttemptBudget(candidates, host, attempts, remaining), undefined, clientSignal, trace,
         );
         const { response } = fetched;
-        if (!response.ok || !response.body) {
+        if (!response.ok) {
           await cancelBody(response);
           lastError = response.status;
           noteImageFailure(res, response.status);
@@ -1874,6 +1896,7 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
             deadlineAt: deadline,
           },
         );
+        if (clientSignal?.aborted || trace?.client_aborted || !res.writableEnded) return;
         markImageHostHealthy(host);
         hostHealthy = true;
         settings.setPreferredImageHost(host);
@@ -1905,7 +1928,9 @@ async function proxyImage(res, urlStr, cacheDays = 7, clientSignal) {
         rememberImageFailure(failureKey, lastStatus, message, trace?.error_type, Date.now(), trace?.upstream_host);
         return sendJson(res, lastStatus, { error: message });
       } finally {
-        noteImageHostResult(host, Date.now() - attemptStarted, hostHealthy);
+        if (!clientSignal?.aborted && !trace?.client_aborted && trace?.error_type !== 'downstream') {
+          noteImageHostResult(host, imageRouteDuration(Date.now() - attemptStarted, trace?.drain_ms), hostHealthy);
+        }
         if (fetched) fetched.cleanup();
         if (!hostHealthy) releaseImageHostProbe(host);
       }
@@ -1956,7 +1981,7 @@ async function proxyImagePath(res, p, clientSignal) {
     }
   }
   try {
-    const hosts = orderImageHosts(settings.imageHosts());
+    const hosts = orderImageCandidates(settings.imageHosts());
     const trace = imageTrace(res);
     const now = Date.now();
     const deadline = now + IMAGE_PATH_TOTAL_TIMEOUT;
@@ -1985,9 +2010,11 @@ async function proxyImagePath(res, p, clientSignal) {
       let hostHealthy = false;
       try {
         const target = host.replace(/\/+$/, '') + p;
-        fetched = await fetchImageResponse(target, Math.min(8000, remaining), undefined, clientSignal, trace);
+        fetched = await fetchImageResponse(
+          target, imageAttemptBudget(hosts, host, attempts, remaining), undefined, clientSignal, trace,
+        );
         const { response } = fetched;
-        if (!response.ok || !response.body) {
+        if (!response.ok) {
           lastError = `HTTP ${response.status}`;
           await cancelBody(response);
           noteImageFailure(res, response.status);
@@ -2008,6 +2035,7 @@ async function proxyImagePath(res, p, clientSignal) {
             deadlineAt: deadline,
           },
         );
+        if (clientSignal?.aborted || trace?.client_aborted || !res.writableEnded) return;
         markImageHostHealthy(host);
         hostHealthy = true;
         settings.setPreferredImageHost(host);
@@ -2042,7 +2070,9 @@ async function proxyImagePath(res, p, clientSignal) {
         }
         /* 尝试下一个域名 */
       } finally {
-        noteImageHostResult(host, Date.now() - attemptStarted, hostHealthy);
+        if (!clientSignal?.aborted && !trace?.client_aborted && trace?.error_type !== 'downstream') {
+          noteImageHostResult(host, imageRouteDuration(Date.now() - attemptStarted, trace?.drain_ms), hostHealthy);
+        }
         if (fetched) fetched.cleanup();
         if (!hostHealthy) releaseImageHostProbe(host);
       }
@@ -3118,6 +3148,9 @@ function imageCompletionMeta(trace, res, started, clientClosed = false) {
     connect_ms: metric('connect_ms'),
     tls_ms: metric('tls_ms'),
     ttfb_ms: metric('ttfb_ms'),
+    read_ms: metric('read_ms'),
+    drain_ms: metric('drain_ms'),
+    reused_socket: trace.reused_socket === true,
     retry_count: metric('retry_count'),
     queue_ms: metric('queue_ms'),
     cache_hit: trace.cache_hit === true,
@@ -3137,7 +3170,8 @@ const IMAGE_STATS_SAMPLE_LIMIT = 5000;
 function newImageStats(now = Date.now()) {
   return {
     since: now, requests: 0, ok: 0, cacheHits: 0, negativeHits: 0,
-    retried: 0, slow: 0, bytes: 0, errors: {}, upstreamDurations: [],
+    retried: 0, slow: 0, bytes: 0, errors: {}, reused: 0,
+    durations: { upstream: [], ttfb: [], read: [], drain: [] },
   };
 }
 let imageStats = newImageStats();
@@ -3153,11 +3187,16 @@ function recordImageStats(meta) {
   if (meta.cache_hit) stats.cacheHits++;
   if (meta.negative_cache) stats.negativeHits++;
   if (meta.retry_count > 0) stats.retried++;
+  if (meta.reused_socket) stats.reused++;
   if (meta.duration_ms >= IMAGE_SLOW_LOG_MS) stats.slow++;
   stats.bytes += meta.bytes;
   if (meta.error_type) stats.errors[meta.error_type] = (stats.errors[meta.error_type] || 0) + 1;
-  if (meta.status === 200 && !meta.error_type && !meta.cache_hit && stats.upstreamDurations.length < IMAGE_STATS_SAMPLE_LIMIT) {
-    stats.upstreamDurations.push(meta.duration_ms);
+  if (meta.status === 200 && !meta.error_type && !meta.cache_hit && stats.durations.upstream.length < IMAGE_STATS_SAMPLE_LIMIT) {
+    // 保留原有端到端指标，新增同一批非缓存成功请求的分段耗时；不收集 URL 或读者标识。
+    stats.durations.upstream.push(meta.duration_ms);
+    stats.durations.ttfb.push(meta.ttfb_ms);
+    stats.durations.read.push(meta.read_ms);
+    stats.durations.drain.push(meta.drain_ms);
   }
 }
 
@@ -3171,7 +3210,8 @@ function flushImageStats(now = Date.now()) {
   const stats = imageStats;
   imageStats = newImageStats(now);
   if (!stats.requests) return null;
-  const durations = stats.upstreamDurations.sort((a, b) => a - b);
+  for (const values of Object.values(stats.durations)) values.sort((a, b) => a - b);
+  const { upstream, ttfb, read, drain } = stats.durations;
   let openCircuits = 0;
   for (const health of imageHostHealth.values()) if (now < health.openUntil) openCircuits++;
   const summary = {
@@ -3183,9 +3223,13 @@ function flushImageStats(now = Date.now()) {
     retried: stats.retried,
     slow: stats.slow,
     bytes: stats.bytes,
-    upstream_p50_ms: percentile(durations, 0.5),
-    upstream_p90_ms: percentile(durations, 0.9),
-    upstream_p99_ms: percentile(durations, 0.99),
+    upstream_p50_ms: percentile(upstream, 0.5),
+    upstream_p90_ms: percentile(upstream, 0.9),
+    upstream_p99_ms: percentile(upstream, 0.99),
+    ttfb_p90_ms: percentile(ttfb, 0.9),
+    read_p90_ms: percentile(read, 0.9),
+    drain_p90_ms: percentile(drain, 0.9),
+    reused_requests: stats.reused,
     open_circuits: openCircuits,
     errors: stats.errors,
   };
@@ -3234,6 +3278,9 @@ const server = http.createServer(async (req, res) => {
         ? ` upstream_host=${trace.upstream_host} retry_count=${trace.retry_count}` : '';
       if (trace?.cache) suffix += ` cache=${trace.cache}`;
       if (trace?.usage) suffix += ` usage=${trace.usage}`;
+      if (status >= 400 && /^[a-z0-9_]{1,32}$/.test(trace?.error_type || '')) {
+        suffix += ` error_type=${trace.error_type}`;
+      }
       const message = `${req.method} ${u.pathname} -> ${status} (${Date.now() - started}ms)${suffix}`;
       console.log(`[api] ${message}`);
       features.addLog(
@@ -3321,7 +3368,11 @@ const server = http.createServer(async (req, res) => {
       const exposed = e instanceof ApiError && e.expose === true;
       if (!exposed) {
         if (e instanceof ApiError && (status === 502 || status === 504)) {
-          console.error(`[api] 上游网关错误 ${req.method} ${u.pathname}: ${e.message}`);
+          // 上游原文可能夹带查询参数或账户信息。真实回源只关联请求号与受控分类。
+          const trace = req.jmwApiTrace;
+          const detail = trace?.upstream_host
+            ? `request_id=${trace.request_id} error_type=${trace.error_type || 'upstream_error'}` : e.message;
+          console.error(`[api] 上游网关错误 ${req.method} ${u.pathname}: ${detail}`);
         } else {
           console.error(`[api] 内部错误 ${req.method} ${u.pathname}:`, e);
         }
@@ -3376,6 +3427,10 @@ const server = http.createServer(async (req, res) => {
     }
   });
 });
+
+// 入口的上游空闲池保留 15s；先由代理淘汰连接，避免它将 POST 发往正在关闭的 socket。
+// 只调整空闲时间，不改变请求/读取预算，退出仍主动关闭空闲连接。
+server.keepAliveTimeout = 20_000;
 
 let imageStatsTimer = null;
 function startServer() {
@@ -3469,6 +3524,9 @@ module.exports = {
   markImageHostHealthy,
   releaseImageHostProbe,
   reserveImageHost,
+  noteImageHostResult,
+  imageAttemptBudget,
+  imageRouteDuration,
   clearImageHostHealth,
   classifyImageFailure,
   imageUrlCandidates,

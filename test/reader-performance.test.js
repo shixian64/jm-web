@@ -25,6 +25,7 @@ function deferred() {
     readerPrefetchOrder,
     filterReaderPrefetchWindow,
     scheduleReaderPrefetch,
+    createReaderDecodeQueue,
     backfillReaderImageDimensions,
     readerDecodedRecord,
     readerRawCacheBytes,
@@ -133,6 +134,55 @@ function deferred() {
   assert.deepStrictEqual(staleCalls, [4]);
   assert.deepStrictEqual(discarded, [4]);
 
+  // 连续跳页：排队中的旧窗口不给 CDN 发请求，已开始的离窗取图马上取消；
+  // 旧请求退出前仍占用原来的槽，不靠轮询、突破并发或清空整章解决。
+  {
+    let visible = 0;
+    const queue = createReaderDecodeQueue(() => 1, () => visible);
+    const starts = [];
+    const old = deferred();
+    let oldSignal;
+    const first = queue.run(0, async (signal) => {
+      starts.push(0);
+      oldSignal = signal;
+      return old.promise;
+    });
+    const read = (idx) => queue.run(idx, async () => { starts.push(idx); return idx; });
+    const outdated = read(1);
+    const ahead = read(4);
+    const urgent = read(5);
+    visible = 5;
+    queue.retain(3, 7);
+    assert.strictEqual(oldSignal.aborted, true);
+    assert.strictEqual(await outdated, null);
+    assert.strictEqual(read(5), urgent, '当前页复用已排队的相同任务');
+    assert.deepStrictEqual(starts, [0]);
+    old.resolve('late');
+    assert.strictEqual(await first, null);
+    assert.strictEqual(await urgent, 5);
+    assert.strictEqual(await ahead, 4);
+    assert.deepStrictEqual(starts, [0, 5, 4]);
+  }
+  {
+    const queue = createReaderDecodeQueue(() => 2, () => 3);
+    const old = deferred(), latest = deferred();
+    let firstSignal, latestSignal;
+    const first = queue.run(3, (s) => { firstSignal = s; return old.promise; });
+    queue.retain(1, 5);
+    assert.strictEqual(firstSignal.aborted, false, '相邻滚动不能取消仍在窗口内的请求');
+    queue.clear();
+    assert.strictEqual(firstSignal.aborted, true);
+    const second = queue.run(3, (s) => { latestSignal = s; return latest.promise; });
+    old.resolve('stale');
+    assert.strictEqual(await first, null);
+    assert.strictEqual(queue.run(3, () => assert.fail('old completion removed new job')), second);
+    assert.strictEqual(latestSignal.aborted, false);
+    latest.resolve('latest');
+    assert.strictEqual(await second, 'latest');
+    await assert.rejects(queue.run(0, () => { throw new Error('decode failed'); }), /decode failed/);
+    assert.strictEqual(await queue.run(0, () => 'retried'), 'retried');
+  }
+
   // 原图路径不得为了读取尺寸调用 createImageBitmap 做一次完整预解码。
   const source = fs.readFileSync(readerPath, 'utf8');
   // 跑实际滚动处理器，页内仍需记录偏移和阅读历史，但不应反复作废当前预取任务。
@@ -160,7 +210,7 @@ function deferred() {
   assert.strictEqual(saves, 8);
   assert.strictEqual(stateForScroll.pageOffset, 0.25);
   const decodeStart = source.indexOf('async function doDecode');
-  const decodeEnd = source.indexOf('\n  function waitForDecodeSlot', decodeStart);
+  const decodeEnd = source.indexOf('\n  function decodeConcurrency', decodeStart);
   assert.ok(decodeStart >= 0 && decodeEnd > decodeStart);
   assert.ok(!source.slice(decodeStart, decodeEnd).includes('createImageBitmap'));
   const rawStart = source.indexOf('const url = URL.createObjectURL(blob);', decodeStart);

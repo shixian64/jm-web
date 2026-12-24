@@ -65,6 +65,9 @@ const {
   markImageHostHealthy,
   releaseImageHostProbe,
   reserveImageHost,
+  noteImageHostResult,
+  imageAttemptBudget,
+  imageRouteDuration,
   clearImageHostHealth,
   classifyImageFailure,
   imageUrlCandidates,
@@ -215,6 +218,7 @@ class MockServerResponse extends EventEmitter {
   // 业务路由测试使用可控 fetch 桩；真实 TLS/lookup 行为由 https-fetch.test.js 覆盖。
   features.outboundFetch = (input, init) => global.fetch(input, init);
   try {
+    assert.strictEqual(server.keepAliveTimeout, 20_000, '服务端空闲超时必须长于入口的 15s 复用窗口');
     // settings.json 类型损坏时应回退到安全值。
     assert.deepStrictEqual(settings.get().customApiHosts, []);
     assert.deepStrictEqual(settings.get().extraImageHosts, []);
@@ -392,6 +396,30 @@ class MockServerResponse extends EventEmitter {
     assert.strictEqual(new Set(signedCandidates.map((url) => url.origin)).size, signedCandidates.length);
     clearImageHostHealth();
 
+    // 首次取图只在已有近期可用的备用线路时缩短首块等待，不改变最后线路/总预算。
+    {
+      const [first, second] = settings.imageHosts();
+      const hosts = [first, second];
+      const now = Date.now();
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now), 8000);
+      noteImageHostResult(second, 400, false, now);
+      noteImageHostResult(second, 380, true, now);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now), 8000, '仅有一次成功不足以缩短首块等待');
+      noteImageHostResult(second, 440, true, now);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now), 4500);
+      assert.strictEqual(imageAttemptBudget(hosts.map((h) => new URL('/media/test', h)), first, 1, 30000, now), 4500);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 2, 30000, now), 8000);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 275, now), 275);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now + 301000), 8000);
+      noteImageHostResult(second, 400, true, now + 301000);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now + 301000), 8000, '旧样本不可作为近期备线依据');
+      noteImageHostResult(second, 400, true, now + 301000);
+      markImageHostFailed(second, 503);
+      assert.strictEqual(imageAttemptBudget(hosts, first, 1, 30000, now + 301000), 8000);
+      assert.strictEqual(imageRouteDuration(8700, 7800), 900, '代理到客户端的写阻塞不应计入 CDN 评分');
+      assert.strictEqual(imageRouteDuration(900, 950), 1);
+      clearImageHostHealth();
+    }
     const streamedCoverKey = imageCacheKeyForPath('/media/albums/streamed-cover.jpg');
     const streamedCover = new Response('streamed-cover', { headers: { 'Content-Type': 'image/jpeg' } });
     const streamedCoverRes = new MockServerResponse();
@@ -1245,6 +1273,37 @@ class MockServerResponse extends EventEmitter {
       assert.strictEqual(authCalls[1].target.origin, authHosts[1]);
       assert.strictEqual(loginJar.apiHost, authHosts[1], '认证 GET 的有效 AVS 换线仍应更新首选域名');
 
+      for (const status of [403, 502]) {
+        let count = 0;
+        global.fetch = async () => {
+          count++;
+          if (status === 403) return new Response('', { status: 403 });
+          if (count === 1) return new Response('', { status: 401 });
+          return new Response('bad gateway', { status: 502 });
+        };
+        response = await originalFetch(`http://127.0.0.1:${port}/api/favorites`, {
+          headers: { Cookie: loginSidCookie },
+        });
+        await response.arrayBuffer();
+        assert.strictEqual(response.status, status);
+        assert.strictEqual(count, status === 403 ? 1 : 2);
+        assert.strictEqual(loginJar.user.username, 'fallback-user');
+        assert.strictEqual(loginJar.cookiesByOrigin[authHosts[1]].AVS, 'avs-from-login');
+      }
+      const secretMarker = 'UPSTREAM_RESPONSE_PRIVATE_MARKER';
+      let log = '';
+      global.fetch = async () => Response.json({ code: 500, errorMsg: secretMarker });
+      console.error = (...args) => { log += args.map(String).join(' '); };
+      try {
+        response = await originalFetch(`http://127.0.0.1:${port}/api/daily`, { headers: { Cookie: loginSidCookie } });
+        assert.strictEqual(response.status, 502);
+        assert.ok(!(await response.text()).includes(secretMarker));
+      } finally {
+        console.error = originalConsoleError;
+      }
+      assert.match(log, /error_type=http_5xx/);
+      assert.ok(!log.includes(secretMarker), '上游原始错误不可直接写日志');
+
       global.fetch = async (_url) => new Response('', { status: 401 });
       response = await originalFetch(`http://127.0.0.1:${port}/api/favorites`, {
         headers: { Cookie: loginSidCookie },
@@ -1552,7 +1611,8 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     assert.strictEqual(imageLog.meta.retry_count, 1);
     assert.strictEqual(imageLog.meta.cache_hit, false);
     assert.strictEqual(imageLog.meta.bytes, Buffer.byteLength('absolute-fallback-image'));
-    for (const field of ['dns_ms', 'connect_ms', 'tls_ms', 'ttfb_ms', 'queue_ms', 'duration_ms']) {
+    assert.strictEqual(typeof imageLog.meta.reused_socket, 'boolean');
+    for (const field of ['dns_ms', 'connect_ms', 'tls_ms', 'ttfb_ms', 'queue_ms', 'read_ms', 'drain_ms', 'duration_ms']) {
       assert.ok(Number.isFinite(imageLog.meta[field]) && imageLog.meta[field] >= 0, field);
     }
     assert.ok(!JSON.stringify(imageLog).includes(imageQueryMarker), '图片日志不得记录签名查询参数');
@@ -1630,7 +1690,8 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
     assert.ok(imageSummary.ok >= 1 && imageSummary.requests > imageSummary.ok);
     assert.ok(imageSummary.errors.upstream_http >= 1, '汇总必须按错误类型计数');
     assert.ok(imageSummary.negative_cache_hits >= 1);
-    for (const field of ['cache_hit_ratio', 'upstream_p50_ms', 'upstream_p90_ms', 'upstream_p99_ms', 'open_circuits']) {
+    for (const field of ['cache_hit_ratio', 'upstream_p50_ms', 'upstream_p90_ms', 'upstream_p99_ms', 'open_circuits',
+      'ttfb_p90_ms', 'read_p90_ms', 'drain_p90_ms', 'reused_requests']) {
       assert.ok(Number.isFinite(imageSummary[field]), field);
     }
     assert.ok(features.getLogs(3).some((item) => item.meta && item.meta.requests === imageSummary.requests),
@@ -2221,17 +2282,30 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
         };
       },
     }), { headers: { 'Content-Type': 'image/png' } });
-    const streamedRes = new MockServerResponse(true);
+    const streamedRes = new MockServerResponse(true, false);
+    streamedRes.jmwImageTrace = {};
     const firstWrite = once(streamedRes, 'write');
     const streamingPromise = sendUpstreamImage(streamedRes, streamed, 1);
     const [firstChunk] = await firstWrite;
     assert.strictEqual(firstChunk.toString(), 'first-');
     assert.strictEqual(streamedRes.writableEnded, false, '首块应在上游结束前写出');
     assert.strictEqual(streamedRes.headers['Content-Length'], undefined);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    streamedRes.emit('drain');
+    await new Promise((resolve) => setTimeout(resolve, 25));
     releaseImage();
     await streamingPromise;
+    assert.ok(streamedRes.jmwImageTrace.drain_ms >= 15, '下游背压单独计时');
+    assert.ok(streamedRes.jmwImageTrace.read_ms >= 15, '上游分块等待单独计时');
     assert.strictEqual(Buffer.concat(streamedRes.chunks).toString(), 'first-second');
     assert.strictEqual(streamedRes.writableEnded, true);
+
+    // 200 + 空流不能当成成功并锁死线路，发头前还可换线。
+    const emptyRes = new MockServerResponse();
+    await assert.rejects(sendUpstreamImage(emptyRes,
+      new Response('', { headers: { 'Content-Type': 'image/webp' } }), 1),
+    (error) => error.code === 502 && isTransientImageFailure(error));
+    assert.strictEqual(emptyRes.headersSent, false);
 
     // 下游停止读取且不断开时，drain 等待必须有界并取消上游。
     let stalledCancelled = 0;
@@ -2396,6 +2470,45 @@ var aid = 5005; var scramble_id = 220980; var speed = '';</script>`, { status: 2
       assert.strictEqual(regResp.status, 200, '单节点 302 HTTP 降级重定向应换线成功');
       assert.strictEqual(await regResp.text(), 'webp-after-downgrade-redirect');
       assert.strictEqual(getImageFailure(imageFailureKey(downgradeUrl, '')), null);
+
+      // 首字节之前可以换线（包括 null body/空流/读失败），发过正文后绝不拼接另一路内容。
+      const imageHeaders = { 'Content-Type': 'image/webp' };
+      for (const [key, body] of [
+        ['null', null], ['empty', ''], ['reset', new ReadableStream({ pull(c) { c.error(new Error('broken')); } })],
+      ]) {
+        clearImageHostHealth();
+        const seen = [];
+        global.fetch = async (url) => {
+          seen.push(new URL(url).origin);
+          return new Response(seen.length === 1 ? body : 'complete', { headers: imageHeaders });
+        };
+        const imageUrl = failoverImgHosts[0] + '/media/photos/8801/' + key + '.webp';
+        const result = await originalFetch('http://127.0.0.1:' + regPort + '/api/img?u=' + encodeURIComponent(imageUrl));
+        assert.strictEqual(await result.text(), 'complete', key);
+        assert.strictEqual(result.status, 200);
+        assert.strictEqual(seen.length, 2);
+        assert.notStrictEqual(seen[0], seen[1]);
+        assert.strictEqual(getImageFailure(imageFailureKey(imageUrl, '')), null);
+      }
+      clearImageHostHealth();
+      let midStreamAttempts = 0;
+      global.fetch = async () => {
+        midStreamAttempts++;
+        return new Response(new ReadableStream({
+          start(c) {
+            c.enqueue(new Uint8Array([1, 2]));
+            setTimeout(() => c.error(new Error('stream interrupted')), 30);
+          },
+        }), { headers: imageHeaders });
+      };
+      const partialPath = '/media/albums/no-partial-cache.webp';
+      await assert.rejects(async () => {
+        const partial = await originalFetch('http://127.0.0.1:' + regPort + '/api/img?path=' + encodeURIComponent(partialPath));
+        await partial.arrayBuffer();
+      });
+      assert.strictEqual(midStreamAttempts, 1);
+      assert.strictEqual(getImageCache(imageCacheKeyForPath(partialPath)), null);
+      clearImageHostHealth();
 
       // 封面在途 single-flight 应在申请图片并发槽位之前合并：即便该 IP 并发槽位已满，相同封面仍直接复用在途回源。
       clearImageCache();

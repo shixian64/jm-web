@@ -4,7 +4,7 @@
 
 'use strict';
 
-const CACHE_VERSION = 'jmw-shell-v41';
+const CACHE_VERSION = 'jmw-shell-v42';
 const ALTERNATE = CACHE_VERSION + '-alternate';
 const CONTROL = CACHE_VERSION + '-control';
 const CACHE_NAMES = [CACHE_VERSION, ALTERNATE, CONTROL];

@@ -62,6 +62,42 @@ const imageResponse = (body = 'img', type = 'image/webp', status = 200) =>
     assert.equal(calls[0].opts.credentials, 'omit');
     assert.equal(calls[0].opts.referrerPolicy, 'no-referrer');
     assert.equal(calls[0].opts.mode, 'cors');
+    assert.equal(calls[0].opts.redirect, 'error');
+
+    // 直连等不到响应头时不必等满 15s；正常传输的大图仍受原总上限保护。
+    const originalSet = global.setTimeout, originalClear = global.clearTimeout;
+    const timers = new Map();
+    try {
+      global.setTimeout = (fn, ms) => { timers.set(ms, fn); return ms; };
+      global.clearTimeout = (id) => timers.delete(id);
+      calls = [];
+      global.fetch = (url, opts) => {
+        calls.push(url);
+        if (url !== sample) return Promise.resolve(imageResponse('fallback'));
+        return new Promise((_, reject) => {
+          opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+        });
+      };
+      const request = fetchChapterImageBlob({ directUrl: sample, proxyUrl: '/p' });
+      assert.ok(timers.has(4500) && timers.has(15000));
+      timers.get(4500)();
+      assert.equal(await (await request).text(), 'fallback');
+      assert.deepEqual(calls, [sample, '/p']);
+      assert.equal(timers.size, 0);
+      global.fetch = async () => {
+        const response = imageResponse('large');
+        response.blob = async () => {
+          assert.equal(timers.has(4500), false);
+          assert.equal(timers.has(15000), true);
+          return new Blob(['large'], { type: 'image/webp' });
+        };
+        return response;
+      };
+      assert.equal(await (await fetchChapterImageBlob({ directUrl: sample, proxyUrl: '/p' })).text(), 'large');
+      assert.equal(timers.size, 0);
+    } finally {
+      global.setTimeout = originalSet; global.clearTimeout = originalClear;
+    }
 
     // 4. 直连网络错误（含 CSP 拦截）→ 回退代理；非图片响应同样回退。
     resetDirectImageHealth();
